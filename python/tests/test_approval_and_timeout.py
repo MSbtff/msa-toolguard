@@ -200,6 +200,118 @@ class ApprovalAndTimeoutTest(unittest.TestCase):
         for line in lines:
             self.assertIn(line["violationCode"], violation_enum)
 
+    def test_preserves_single_use_grant_on_budget_exceeded_and_replays_completed_without_reapproval(self) -> None:
+        now = [datetime(2026, 12, 3, 0, 0, 0, tzinfo=timezone.utc)]
+        store = InMemoryToolExecutionStore(entry_ttl_seconds=3600.0)
+        gate = InMemoryApprovalGate(clock=lambda: now[0])
+        calls = 0
+
+        read_policy = ToolPolicy(name="read_item", access_level=AccessLevel.READ_ONLY, max_calls=5)
+        approve_policy = ToolPolicy(
+            name="refund_payment",
+            access_level=AccessLevel.MUTATING,
+            max_calls=5,
+            bound_parameters=("accountId",),
+            require_approval=True,
+        )
+
+        gate.grant("acct-py-b", "refund_payment", {"accountId": 7, "amount": 500}, "ops", 300.0)
+
+        exhausted = ToolSession(
+            scope_key="acct-py-b",
+            max_access_level=AccessLevel.MUTATING,
+            max_total_calls=1,
+            bound_parameters={"accountId": 7},
+            execution_store=store,
+            approval_gate=gate,
+            clock=lambda: now[0],
+        )
+        exhausted.register_tool(read_policy, lambda args: ToolExecutionOutcome.completed({"ok": True}))
+
+        def do_refund(args: dict) -> ToolExecutionOutcome:
+            nonlocal calls
+            calls += 1
+            return ToolExecutionOutcome.completed({"refunded": True, "amount": args["amount"]})
+
+        exhausted.register_tool(approve_policy, do_refund)
+        exhausted.execute("read_item", {})
+        with self.assertRaises(GuardrailError) as budget_ctx:
+            exhausted.execute("refund_payment", {"amount": 500}, request_id="req-py-b-1")
+        self.assertEqual(ViolationCode.CALL_BUDGET_EXCEEDED, budget_ctx.exception.violation.code)
+        self.assertEqual(0, calls)
+
+        active = ToolSession(
+            scope_key="acct-py-b",
+            max_access_level=AccessLevel.MUTATING,
+            bound_parameters={"accountId": 7},
+            execution_store=store,
+            approval_gate=gate,
+            clock=lambda: now[0],
+        )
+        active.register_tool(approve_policy, do_refund)
+        first = active.execute("refund_payment", {"amount": 500}, request_id="req-py-b-1")
+        self.assertEqual(ToolExecutionStatus.COMPLETED, first.status)
+        self.assertFalse(first.replayed)
+        self.assertEqual(1, calls)
+
+        now[0] += timedelta(minutes=10)
+
+        restarted = ToolSession(
+            scope_key="acct-py-b",
+            max_access_level=AccessLevel.MUTATING,
+            bound_parameters={"accountId": 7},
+            execution_store=store,
+            clock=lambda: now[0],
+        )
+        restarted.register_tool(
+            approve_policy,
+            lambda args: (_ for _ in ()).throw(AssertionError("must not invoke downstream on completed replay")),
+        )
+
+        with self.assertRaises(GuardrailError) as conflict_ctx:
+            restarted.execute("refund_payment", {"amount": 999}, request_id="req-py-b-1")
+        self.assertEqual(ViolationCode.IDEMPOTENCY_CONFLICT, conflict_ctx.exception.violation.code)
+        self.assertEqual(0, restarted.total_call_count)
+
+        replayed = restarted.execute("refund_payment", {"amount": 500}, request_id="req-py-b-1")
+        self.assertTrue(replayed.replayed)
+        self.assertEqual(ToolExecutionStatus.COMPLETED, replayed.status)
+        self.assertEqual(500, replayed.facts["amount"])
+        self.assertTrue(restarted.evidence_ledger.has_completed_tool("refund_payment"))
+
+        with self.assertRaises(GuardrailError) as new_req_ctx:
+            restarted.execute("refund_payment", {"amount": 500}, request_id="req-py-b-2")
+        self.assertEqual(ViolationCode.APPROVAL_REQUIRED, new_req_ctx.exception.violation.code)
+
+    def test_in_memory_approval_gate_capacity_bounds_and_pruning(self) -> None:
+        now = [datetime(2026, 12, 3, 1, 0, 0, tzinfo=timezone.utc)]
+        with self.assertRaises(ValueError):
+            InMemoryApprovalGate(clock=lambda: now[0], max_grants=0)
+
+        gate = InMemoryApprovalGate(clock=lambda: now[0], max_grants=2)
+        g1 = gate.grant("s", "t", {"k": 1}, "ops", 10.0)
+        g2 = gate.grant("s", "t", {"k": 2}, "ops", 300.0)
+        self.assertEqual(2, gate.size())
+
+        now[0] += timedelta(seconds=11)
+        self.assertEqual(1, gate.prune_expired())
+        self.assertEqual(1, gate.size())
+        self.assertFalse(gate.revoke(g1))
+
+        gate.grant("s", "t", {"k": 3}, "ops", 300.0)
+        from msa_toolguard import ApprovalRequest, canonical_sha256
+
+        self.assertTrue(
+            gate.check(ApprovalRequest("s1", "s", "t", "r2", canonical_sha256({"k": 2}), {"k": 2})).approved
+        )
+        gate.grant("s", "t", {"k": 4}, "ops", 300.0)
+        self.assertEqual(2, gate.size())
+        self.assertFalse(gate.revoke(g2))
+
+        gate.grant("s", "t", {"k": 5}, "ops", 300.0)
+        gate.grant("s", "t", {"k": 6}, "ops", 300.0)
+        self.assertEqual(2, gate.size())
+
 
 if __name__ == "__main__":
     unittest.main()

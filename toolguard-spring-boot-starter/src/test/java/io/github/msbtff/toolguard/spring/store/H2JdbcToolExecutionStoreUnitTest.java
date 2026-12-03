@@ -237,4 +237,51 @@ class H2JdbcToolExecutionStoreUnitTest {
             }
         }
     }
+
+    @Test
+    void replaysCompletedExecutionAfterRestartWithoutApprovalAndRejectsConflictingDigest() {
+        try (HikariDataSource ds = newH2DataSource(4, 5_000)) {
+            JdbcToolExecutionStore store = new JdbcToolExecutionStore(ds);
+            io.github.msbtff.toolguard.core.InMemoryApprovalGate gate =
+                new io.github.msbtff.toolguard.core.InMemoryApprovalGate();
+            ToolPolicy approvedPolicy = ToolPolicy.builder("approve_disposal")
+                .accessLevel(AccessLevel.MUTATING)
+                .maxCalls(5)
+                .requireApproval(true)
+                .build();
+
+            gate.grant("acct-h2-apr", "approve_disposal", Map.of("qty", 5L), "ops", Duration.ofMinutes(5));
+            ToolSession s1 = ToolSession.builder()
+                .scopeKey("acct-h2-apr")
+                .maxAccessLevel(AccessLevel.MUTATING)
+                .executionStore(store)
+                .approvalGate(gate)
+                .registerTool(approvedPolicy, args -> ToolExecutionOutcome.completed(Map.of("ok", true)))
+                .build();
+            ToolExecutionOutcome first = s1.execute("approve_disposal", Map.of("qty", 5L), "req-h2-apr-1");
+            assertEquals(ToolExecutionStatus.COMPLETED, first.status());
+            assertFalse(first.replayed());
+
+            ToolSession restarted = ToolSession.builder()
+                .scopeKey("acct-h2-apr")
+                .maxAccessLevel(AccessLevel.MUTATING)
+                .executionStore(store)
+                .approvalGate(io.github.msbtff.toolguard.core.ApprovalGate.DENY_ALL)
+                .registerTool(approvedPolicy, args -> {
+                    throw new AssertionError("must not invoke downstream on JDBC replay");
+                })
+                .build();
+
+            GuardrailException conflict = assertThrows(
+                GuardrailException.class,
+                () -> restarted.execute("approve_disposal", Map.of("qty", 99L), "req-h2-apr-1")
+            );
+            assertEquals(ViolationCode.IDEMPOTENCY_CONFLICT, conflict.violation().code());
+
+            ToolExecutionOutcome replayed = restarted.execute("approve_disposal", Map.of("qty", 5L), "req-h2-apr-1");
+            assertTrue(replayed.replayed());
+            assertEquals(ToolExecutionStatus.COMPLETED, replayed.status());
+            assertTrue(restarted.evidenceLedger().hasCompletedTool("approve_disposal"));
+        }
+    }
 }

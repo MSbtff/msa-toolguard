@@ -3,17 +3,21 @@ package io.github.msbtff.toolguard.core;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
 
 /**
- * Thread-safe in-memory {@link ApprovalGate} that binds every approval strictly to
- * {@code (scopeKey, toolName, payloadDigest)}, enforces TTL expiration, supports revocation,
- * and consumes each grant once while still allowing idempotent retries of the same {@code requestId}.
+ * Thread-safe, bounded in-memory {@link ApprovalGate} that binds every approval strictly to
+ * {@code (scopeKey, toolName, payloadDigest)}, enforces TTL expiration and capacity bounds,
+ * supports revocation, and consumes each grant once while still allowing idempotent retries
+ * of the same {@code requestId}.
  */
 public final class InMemoryApprovalGate implements ApprovalGate {
+    public static final int DEFAULT_MAX_GRANTS = 10_000;
+
     private static final class Grant {
         final String approvalId;
         final String scopeKey;
@@ -42,14 +46,23 @@ public final class InMemoryApprovalGate implements ApprovalGate {
         }
     }
 
+    private final int maxGrants;
     private final Clock clock;
     private final Map<String, Grant> grantsById = new LinkedHashMap<>();
 
     public InMemoryApprovalGate() {
-        this(Clock.systemUTC());
+        this(DEFAULT_MAX_GRANTS, Clock.systemUTC());
     }
 
     public InMemoryApprovalGate(Clock clock) {
+        this(DEFAULT_MAX_GRANTS, clock);
+    }
+
+    public InMemoryApprovalGate(int maxGrants, Clock clock) {
+        if (maxGrants < 1) {
+            throw new IllegalArgumentException("maxGrants must be >= 1");
+        }
+        this.maxGrants = maxGrants;
         this.clock = Objects.requireNonNull(clock, "clock");
     }
 
@@ -85,9 +98,11 @@ public final class InMemoryApprovalGate implements ApprovalGate {
         if (ttl.isZero() || ttl.isNegative()) {
             throw new IllegalArgumentException("ttl must be positive");
         }
+        Instant now = clock.instant();
         String approvalId = "apr-" + UUID.randomUUID();
-        Instant expiresAt = clock.instant().plus(ttl);
+        Instant expiresAt = now.plus(ttl);
         grantsById.put(approvalId, new Grant(approvalId, scopeKey, toolName, payloadDigest, approver, expiresAt));
+        enforceCapacityLocked(approvalId, now);
         return approvalId;
     }
 
@@ -98,6 +113,15 @@ public final class InMemoryApprovalGate implements ApprovalGate {
         }
         grant.revoked = true;
         return true;
+    }
+
+    public synchronized int pruneExpired() {
+        return pruneInactiveLocked(clock.instant());
+    }
+
+    public synchronized int size() {
+        pruneInactiveLocked(clock.instant());
+        return grantsById.size();
     }
 
     @Override
@@ -130,6 +154,44 @@ public final class InMemoryApprovalGate implements ApprovalGate {
                 + "' in scope '" + request.scopeKey()
                 + "' with payload digest " + request.payloadDigest()
         );
+    }
+
+    private void enforceCapacityLocked(String protectedApprovalId, Instant now) {
+        if (grantsById.size() <= maxGrants) {
+            return;
+        }
+        pruneInactiveLocked(now);
+        if (grantsById.size() > maxGrants) {
+            Iterator<Map.Entry<String, Grant>> it = grantsById.entrySet().iterator();
+            while (grantsById.size() > maxGrants && it.hasNext()) {
+                Map.Entry<String, Grant> entry = it.next();
+                if (!entry.getKey().equals(protectedApprovalId) && entry.getValue().consumed) {
+                    it.remove();
+                }
+            }
+        }
+        if (grantsById.size() > maxGrants) {
+            Iterator<Map.Entry<String, Grant>> it = grantsById.entrySet().iterator();
+            while (grantsById.size() > maxGrants && it.hasNext()) {
+                Map.Entry<String, Grant> entry = it.next();
+                if (!entry.getKey().equals(protectedApprovalId)) {
+                    it.remove();
+                }
+            }
+        }
+    }
+
+    private int pruneInactiveLocked(Instant now) {
+        int removed = 0;
+        Iterator<Map.Entry<String, Grant>> it = grantsById.entrySet().iterator();
+        while (it.hasNext()) {
+            Grant grant = it.next().getValue();
+            if (grant.revoked || now.isAfter(grant.expiresAt)) {
+                it.remove();
+                removed++;
+            }
+        }
+        return removed;
     }
 
     private static boolean matchesTarget(Grant grant, ApprovalRequest request) {

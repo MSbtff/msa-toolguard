@@ -142,50 +142,35 @@ class ToolSession:
             needs_approval = policy.requires_approval_for(resolved_args)
             payload_digest = canonical_sha256(resolved_args) if (needs_approval or normalized_request_id is not None) else None
 
-            if needs_approval:
-                assert payload_digest is not None
-                decision = self._approval_gate.check(
-                    ApprovalRequest(
-                        session_id=self.session_id,
-                        scope_key=self.scope_key,
-                        tool_name=safe_name,
-                        request_id=normalized_request_id,
-                        payload_digest=payload_digest,
-                        arguments=dict(resolved_args),
-                    )
-                )
-                if not decision.approved:
-                    message = decision.reason or f"Tool '{safe_name}' requires explicit approval"
-                    hint = (
-                        f"Await approval '{decision.approval_id}' for payloadDigest={payload_digest}"
-                        if decision.approval_id
-                        else f"Obtain explicit approval for payloadDigest={payload_digest} before retrying '{safe_name}'."
-                    )
-                    raise self._deny(ViolationCode.APPROVAL_REQUIRED, safe_name, message, hint)
-
             self._check_and_increment_budgets(policy)
             budget_reserved = True
 
             if normalized_request_id is not None:
                 assert payload_digest is not None
-                outcome = self.execution_store.execute_idempotent(
-                    self.scope_key,
-                    safe_name,
-                    normalized_request_id,
-                    payload_digest,
-                    lambda: self._invoke_and_record(policy, handler, resolved_args, normalized_request_id),
+                replayed_lookup = getattr(self.execution_store, "find_replayed_outcome", None)
+                replayed = (
+                    replayed_lookup(self.scope_key, safe_name, normalized_request_id, payload_digest)
+                    if callable(replayed_lookup)
+                    else None
                 )
-                if outcome.replayed or outcome.evidence_id is None:
-                    synced = self.evidence_ledger.record_replayed(
-                        outcome.evidence_id,
-                        policy.evidence_prefix,
-                        policy.name,
-                        outcome.status,
+                if replayed is not None:
+                    outcome = self._sync_replayed_evidence(policy, normalized_request_id, replayed)
+                else:
+                    if needs_approval:
+                        self._enforce_approval(safe_name, normalized_request_id, payload_digest, resolved_args)
+                    outcome = self.execution_store.execute_idempotent(
+                        self.scope_key,
+                        safe_name,
                         normalized_request_id,
-                        outcome.facts,
+                        payload_digest,
+                        lambda: self._invoke_and_record(policy, handler, resolved_args, normalized_request_id),
                     )
-                    outcome = outcome.with_evidence(synced.evidence_id, normalized_request_id)
+                    if outcome.replayed or outcome.evidence_id is None:
+                        outcome = self._sync_replayed_evidence(policy, normalized_request_id, outcome)
             else:
+                if needs_approval:
+                    assert payload_digest is not None
+                    self._enforce_approval(safe_name, None, payload_digest, resolved_args)
                 outcome = self._invoke_and_record(policy, handler, resolved_args, None)
 
             self._emit(
@@ -216,18 +201,63 @@ class ToolSession:
             )
             raise
         except Exception:
-            self._emit(
-                ToolExecutionEvent(
-                    session_id=self.session_id,
-                    tool_name=safe_name,
-                    allowed=True,
-                    violation_code=None,
-                    status=None,
-                    replayed=False,
-                    elapsed_ms=round((time.perf_counter() - started) * 1000.0, 3),
+            try:
+                self._emit(
+                    ToolExecutionEvent(
+                        session_id=self.session_id,
+                        tool_name=safe_name,
+                        allowed=True,
+                        violation_code=None,
+                        status=None,
+                        replayed=False,
+                        elapsed_ms=round((time.perf_counter() - started) * 1000.0, 3),
+                    )
                 )
-            )
+            except Exception:
+                pass
             raise
+
+    def _enforce_approval(
+        self,
+        safe_name: str,
+        normalized_request_id: str | None,
+        payload_digest: str,
+        resolved_args: dict[str, Any],
+    ) -> None:
+        decision = self._approval_gate.check(
+            ApprovalRequest(
+                session_id=self.session_id,
+                scope_key=self.scope_key,
+                tool_name=safe_name,
+                request_id=normalized_request_id,
+                payload_digest=payload_digest,
+                arguments=dict(resolved_args),
+            )
+        )
+        if not decision.approved:
+            message = decision.reason or f"Tool '{safe_name}' requires explicit approval"
+            hint = (
+                f"Await approval '{decision.approval_id}' for payloadDigest={payload_digest}"
+                if decision.approval_id
+                else f"Obtain explicit approval for payloadDigest={payload_digest} before retrying '{safe_name}'."
+            )
+            raise self._deny(ViolationCode.APPROVAL_REQUIRED, safe_name, message, hint)
+
+    def _sync_replayed_evidence(
+        self,
+        policy: ToolPolicy,
+        request_id: str,
+        outcome: ToolExecutionOutcome,
+    ) -> ToolExecutionOutcome:
+        synced = self.evidence_ledger.record_replayed(
+            outcome.evidence_id,
+            policy.evidence_prefix,
+            policy.name,
+            outcome.status,
+            request_id,
+            outcome.facts,
+        )
+        return outcome.with_evidence(synced.evidence_id, request_id)
 
     def _invoke_and_record(
         self,
@@ -325,7 +355,7 @@ class ToolSession:
                     f"Ensure the host session binds '{bound_key}' before invoking this tool.",
                 )
             expected = self.bound_parameters[bound_key]
-            if bound_key in resolved and resolved[bound_key] != expected:
+            if bound_key in resolved and not self._bound_values_equal(resolved[bound_key], expected):
                 raise self._deny(
                     ViolationCode.SCOPE_VIOLATION,
                     policy.name,
@@ -334,6 +364,12 @@ class ToolSession:
                 )
             resolved[bound_key] = expected
         return resolved
+
+    @staticmethod
+    def _bound_values_equal(actual: Any, expected: Any) -> bool:
+        if isinstance(actual, bool) != isinstance(expected, bool):
+            return False
+        return actual == expected
 
     def _normalize_request_id(self, policy: ToolPolicy, request_id: str | None) -> str | None:
         trimmed = request_id.strip() if isinstance(request_id, str) else None

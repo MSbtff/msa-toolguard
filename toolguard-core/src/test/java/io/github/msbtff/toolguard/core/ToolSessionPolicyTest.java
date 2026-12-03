@@ -216,4 +216,35 @@ class ToolSessionPolicyTest {
 
         assertThrows(IllegalArgumentException.class, () -> ToolSession.builder().maxTotalCalls(0));
     }
+
+    @Test
+    void boundParametersCompareIntegralNumbersConsistentlyWhileBlockingTypeMismatch() {
+        ToolSession session = ToolSession.builder()
+            .maxAccessLevel(AccessLevel.READ_ONLY)
+            .bindParameter("accountId", 7L)
+            .registerTool(
+                ToolPolicy.builder("get_account").boundParameters("accountId").maxCalls(5).build(),
+                args -> ToolExecutionOutcome.completed(Map.of("accountId", args.get("accountId")))
+            )
+            .build();
+
+        ToolExecutionOutcome fromInt = session.execute("get_account", Map.of("accountId", 7));
+        assertEquals(ToolExecutionStatus.COMPLETED, fromInt.status());
+        assertEquals(7L, fromInt.facts().get("accountId"));
+
+        ToolExecutionOutcome fromShort = session.execute("get_account", Map.of("accountId", (short) 7));
+        assertEquals(ToolExecutionStatus.COMPLETED, fromShort.status());
+
+        GuardrailException wrongInt = assertThrows(
+            GuardrailException.class,
+            () -> session.execute("get_account", Map.of("accountId", 8))
+        );
+        assertEquals(ViolationCode.SCOPE_VIOLATION, wrongInt.violation().code());
+
+        GuardrailException wrongType = assertThrows(
+            GuardrailException.class,
+            () -> session.execute("get_account", Map.of("accountId", "7"))
+        );
+        assertEquals(ViolationCode.SCOPE_VIOLATION, wrongType.violation().code());
+    }
 }

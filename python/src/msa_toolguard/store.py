@@ -64,6 +64,33 @@ class InMemoryToolExecutionStore:
             self._prune_expired_locked(self._clock())
             return len(self._entries)
 
+    def find_replayed_outcome(
+        self,
+        scope_key: str,
+        tool_name: str,
+        request_id: str,
+        payload_digest: str,
+    ) -> ToolExecutionOutcome | None:
+        key = (scope_key, tool_name, request_id)
+        existing = self._get_non_expired(key, self._clock())
+        if existing is None:
+            return None
+        if existing.payload_digest != payload_digest:
+            raise GuardrailError(
+                GuardrailViolation(
+                    code=ViolationCode.IDEMPOTENCY_CONFLICT,
+                    tool_name=tool_name,
+                    message=f"requestId '{request_id}' was already used with different arguments",
+                    repair_hint=(
+                        f"Use the exact same arguments when retrying requestId '{request_id}', "
+                        "or generate a new requestId."
+                    ),
+                )
+            )
+        if existing.outcome.status != ToolExecutionStatus.PENDING:
+            return existing.outcome.as_replayed()
+        return None
+
     def execute_idempotent(
         self,
         scope_key: str,

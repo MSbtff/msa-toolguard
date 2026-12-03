@@ -227,6 +227,47 @@ public final class JdbcToolExecutionStore implements ToolExecutionStore {
         }
     }
 
+    @Override
+    public Optional<ToolExecutionOutcome> findReplayedOutcome(
+        String scopeKey,
+        String toolName,
+        String requestId,
+        String payloadDigest
+    ) {
+        Objects.requireNonNull(scopeKey, "scopeKey");
+        Objects.requireNonNull(toolName, "toolName");
+        Objects.requireNonNull(requestId, "requestId");
+        Objects.requireNonNull(payloadDigest, "payloadDigest");
+        String sql = "SELECT payload_digest, status, evidence_id, rejection_code, message, facts_json FROM "
+            + tableName + " WHERE scope_key = ? AND tool_name = ? AND request_id = ?";
+        try (Connection conn = dataSource.getConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setQueryTimeout(queryTimeoutSeconds);
+            ps.setString(1, scopeKey);
+            ps.setString(2, toolName);
+            ps.setString(3, requestId);
+            try (ResultSet rs = ps.executeQuery()) {
+                if (!rs.next()) {
+                    return Optional.empty();
+                }
+                RowState row = readRow(rs);
+                if (!row.payloadDigest().equals(payloadDigest)) {
+                    throw new GuardrailException(new GuardrailViolation(
+                        ViolationCode.IDEMPOTENCY_CONFLICT,
+                        toolName,
+                        "requestId '" + requestId + "' was already used with different arguments",
+                        "Use the exact same arguments when retrying requestId '" + requestId + "', or generate a new requestId."
+                    ));
+                }
+                if (row.status() != ToolExecutionStatus.PENDING) {
+                    return Optional.of(row.toReplayedOutcome(requestId));
+                }
+                return Optional.empty();
+            }
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed to read toolguard execution row", e);
+        }
+    }
+
     /**
      * Removes terminal ({@code COMPLETED} / {@code REJECTED}) records updated before {@code cutoff}.
      * Active {@code PENDING} rows are never purged so uncertain executions cannot lose idempotency protection.

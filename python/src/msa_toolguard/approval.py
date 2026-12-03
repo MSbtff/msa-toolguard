@@ -74,10 +74,21 @@ class _Grant:
     revoked: bool = False
 
 
-class InMemoryApprovalGate:
-    """Thread-safe payload-digest-bound, TTL-bounded, single-use approval gate."""
+DEFAULT_MAX_GRANTS = 10_000
 
-    def __init__(self, clock: Callable[[], datetime] | None = None) -> None:
+
+class InMemoryApprovalGate:
+    """Thread-safe, bounded payload-digest-bound, TTL-bounded, single-use approval gate."""
+
+    def __init__(
+        self,
+        clock: Callable[[], datetime] | None = None,
+        *,
+        max_grants: int = DEFAULT_MAX_GRANTS,
+    ) -> None:
+        if max_grants < 1:
+            raise ValueError("max_grants must be >= 1")
+        self._max_grants = max_grants
         self._clock = clock or (lambda: datetime.now(timezone.utc))
         self._lock = Lock()
         self._grants: dict[str, _Grant] = {}
@@ -108,8 +119,9 @@ class InMemoryApprovalGate:
     ) -> str:
         if ttl_seconds <= 0:
             raise ValueError("ttl_seconds must be positive")
+        now = self._clock()
         approval_id = f"apr-{uuid4()}"
-        expires_at = self._clock() + timedelta(seconds=ttl_seconds)
+        expires_at = now + timedelta(seconds=ttl_seconds)
         with self._lock:
             self._grants[approval_id] = _Grant(
                 approval_id=approval_id,
@@ -119,6 +131,7 @@ class InMemoryApprovalGate:
                 approver=approver,
                 expires_at=expires_at,
             )
+            self._enforce_capacity_locked(approval_id, now)
         return approval_id
 
     def revoke(self, approval_id: str) -> bool:
@@ -128,6 +141,15 @@ class InMemoryApprovalGate:
                 return False
             grant.revoked = True
             return True
+
+    def prune_expired(self) -> int:
+        with self._lock:
+            return self._prune_inactive_locked(self._clock())
+
+    def size(self) -> int:
+        with self._lock:
+            self._prune_inactive_locked(self._clock())
+            return len(self._grants)
 
     def check(self, request: ApprovalRequest) -> ApprovalDecision:
         now = self._clock()
@@ -156,6 +178,33 @@ class InMemoryApprovalGate:
             f"No valid approval grant for tool '{request.tool_name}' "
             f"in scope '{request.scope_key}' with payload digest {request.payload_digest}"
         )
+
+    def _enforce_capacity_locked(self, protected_id: str, now: datetime) -> None:
+        if len(self._grants) <= self._max_grants:
+            return
+        self._prune_inactive_locked(now)
+        if len(self._grants) > self._max_grants:
+            for candidate_id in list(self._grants.keys()):
+                if len(self._grants) <= self._max_grants:
+                    break
+                if candidate_id != protected_id and self._grants[candidate_id].consumed:
+                    del self._grants[candidate_id]
+        if len(self._grants) > self._max_grants:
+            for candidate_id in list(self._grants.keys()):
+                if len(self._grants) <= self._max_grants:
+                    break
+                if candidate_id != protected_id:
+                    del self._grants[candidate_id]
+
+    def _prune_inactive_locked(self, now: datetime) -> int:
+        stale_ids = [
+            grant_id
+            for grant_id, grant in self._grants.items()
+            if grant.revoked or now > grant.expires_at
+        ]
+        for grant_id in stale_ids:
+            del self._grants[grant_id]
+        return len(stale_ids)
 
     @staticmethod
     def _matches(grant: _Grant, request: ApprovalRequest) -> bool:
