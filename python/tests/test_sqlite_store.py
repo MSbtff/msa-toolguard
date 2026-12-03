@@ -201,6 +201,122 @@ class SQLiteToolExecutionStoreTest(unittest.TestCase):
                 blocker.execute("ROLLBACK")
                 blocker.close()
 
+    def test_in_memory_sqlite_store_persists_across_operations_and_closes_cleanly(self) -> None:
+        t0 = datetime(2026, 12, 3, 0, 0, 0, tzinfo=timezone.utc)
+        t0_ms = int(t0.timestamp() * 1000)
+        with SQLiteToolExecutionStore(":memory:", clock_ms=lambda: t0_ms) as store:
+            policy = ToolPolicy(name="retry_disposal", access_level=AccessLevel.MUTATING, max_calls=5)
+            calls = 0
+
+            def handler(_args: dict) -> ToolExecutionOutcome:
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    raise UncertainExecutionError("network drop")
+                return ToolExecutionOutcome.completed({"movementId": 701})
+
+            session = ToolSession(
+                scope_key="acct-mem",
+                max_access_level=AccessLevel.MUTATING,
+                execution_store=store,
+            )
+            session.register_tool(policy, handler)
+
+            pending = session.execute("retry_disposal", {"qty": 2}, request_id="req-mem-1")
+            self.assertEqual(ToolExecutionStatus.PENDING, pending.status)
+
+            with self.assertRaises(GuardrailError) as conflict:
+                session.execute("retry_disposal", {"qty": 9}, request_id="req-mem-1")
+            self.assertEqual(ViolationCode.IDEMPOTENCY_CONFLICT, conflict.exception.violation.code)
+
+            completed = session.execute("retry_disposal", {"qty": 2}, request_id="req-mem-1")
+            self.assertEqual(ToolExecutionStatus.COMPLETED, completed.status)
+            self.assertFalse(completed.replayed)
+
+            replayed = session.execute("retry_disposal", {"qty": 2}, request_id="req-mem-1")
+            self.assertTrue(replayed.replayed)
+            self.assertEqual(2, calls)
+            self.assertEqual(1, store.purge_terminal_before(t0 + timedelta(hours=1)))
+            self.assertIsNone(store.find("acct-mem", "retry_disposal", "req-mem-1"))
+
+        with self.assertRaises(RuntimeError):
+            store.find("acct-mem", "retry_disposal", "req-mem-1")
+
+    def test_concurrent_lock_timeout_returns_pending_promptly_for_file_and_memory_stores(self) -> None:
+        from threading import Event
+
+        def verify_lock_timeout(store: SQLiteToolExecutionStore) -> None:
+            entered = Event()
+            release = Event()
+
+            def slow_action() -> ToolExecutionOutcome:
+                entered.set()
+                release.wait(timeout=3.0)
+                return ToolExecutionOutcome.completed({"ok": True})
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                holder = pool.submit(
+                    store.execute_idempotent, "acct-lt", "retry_disposal", "req-a", "d-a", slow_action
+                )
+                self.assertTrue(entered.wait(timeout=2.0))
+                started = time.monotonic()
+                waiter = store.execute_idempotent(
+                    "acct-lt",
+                    "retry_disposal",
+                    "req-b",
+                    "d-b",
+                    lambda: ToolExecutionOutcome.completed({"shouldNotRun": True}),
+                )
+                elapsed = time.monotonic() - started
+                self.assertEqual(ToolExecutionStatus.PENDING, waiter.status)
+                self.assertIn("Timed out waiting for SQLite execution lock", waiter.message or "")
+                self.assertLess(elapsed, 0.8)
+                release.set()
+                self.assertEqual(ToolExecutionStatus.COMPLETED, holder.result(timeout=5.0).status)
+
+        with TemporaryDirectory() as tmp:
+            verify_lock_timeout(SQLiteToolExecutionStore(Path(tmp) / "file_lt.db", lock_timeout_seconds=0.1))
+        with SQLiteToolExecutionStore(":memory:", lock_timeout_seconds=0.1) as mem_store:
+            verify_lock_timeout(mem_store)
+
+    def test_replays_completed_execution_after_restart_without_reapproval(self) -> None:
+        from msa_toolguard import InMemoryApprovalGate
+
+        with TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "approval_replay.db"
+            policy = ToolPolicy(
+                name="approve_write",
+                access_level=AccessLevel.MUTATING,
+                max_calls=5,
+                require_approval=True,
+            )
+            gate = InMemoryApprovalGate()
+            gate.grant("acct-sq-apr", "approve_write", {"qty": 4}, "ops", 300.0)
+
+            s1 = ToolSession(
+                scope_key="acct-sq-apr",
+                max_access_level=AccessLevel.MUTATING,
+                execution_store=SQLiteToolExecutionStore(db_path),
+                approval_gate=gate,
+            )
+            s1.register_tool(policy, lambda args: ToolExecutionOutcome.completed({"qty": args["qty"]}))
+            first = s1.execute("approve_write", {"qty": 4}, request_id="req-sq-apr-1")
+            self.assertEqual(ToolExecutionStatus.COMPLETED, first.status)
+
+            restarted = ToolSession(
+                scope_key="acct-sq-apr",
+                max_access_level=AccessLevel.MUTATING,
+                execution_store=SQLiteToolExecutionStore(db_path, initialize_schema=False),
+            )
+            restarted.register_tool(
+                policy,
+                lambda args: (_ for _ in ()).throw(AssertionError("must not invoke downstream on SQLite replay")),
+            )
+            replayed = restarted.execute("approve_write", {"qty": 4}, request_id="req-sq-apr-1")
+            self.assertTrue(replayed.replayed)
+            self.assertEqual(ToolExecutionStatus.COMPLETED, replayed.status)
+            self.assertTrue(restarted.evidence_ledger.has_completed_tool("approve_write"))
+
 
 if __name__ == "__main__":
     unittest.main()

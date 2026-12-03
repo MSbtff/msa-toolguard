@@ -251,6 +251,81 @@ class CoreContractsTest(unittest.TestCase):
         ok = session.execute("search_items", {"query": "milk"})
         self.assertEqual(ToolExecutionStatus.COMPLETED, ok.status)
 
+    def test_audit_log_formatter_markdown_table_escaping_and_session_json_parity(self) -> None:
+        fixed_time = datetime(2026, 12, 3, 2, 0, 0, tzinfo=timezone.utc)
+        formatter = AuditLogFormatter()
+        audit = AuditTrailListener(formatter, clock=lambda: fixed_time)
+        session = ToolSession(
+            session_id="sess`md",
+            max_access_level=AccessLevel.MUTATING,
+            clock=lambda: fixed_time,
+            listeners=[audit],
+        )
+        session.register_tool(
+            ToolPolicy(name="get_disposal", max_calls=2),
+            lambda args: ToolExecutionOutcome.completed({"note": "a|b\nc", "token": "secret-123"}),
+        )
+        session.execute("get_disposal", {}, request_id="req|1\n2")
+
+        verifier = OutputVerifier(required_tools=["get_disposal", "missing_tool"])
+        verification = verifier.verify(AgentOutput("done", ("E1",)), session.evidence_ledger)
+        self.assertFalse(verification.verified)
+
+        md = formatter.format_session_markdown("sess`md", audit.entries(), session.evidence_ledger, verification)
+        self.assertIn("## ToolGuard Audit Report (`sess'md`)", md)
+        self.assertIn("|---|---|---|---|---|---|", md)
+        self.assertNotIn("|---|---|---|---|---|---\n", md)
+        self.assertIn("| Evidence ID | Tool | Status | Request ID | Digest (prefix) | Facts |", md)
+        self.assertIn("`req\\|1 2`", md)
+        self.assertIn("a\\|b\\nc", md)
+        self.assertIn("[REDACTED]", md)
+        self.assertNotIn("secret-123", md)
+        self.assertIn("### Verification Failures", md)
+        self.assertIn("REQUIRED_TOOL_MISSING", md)
+
+        session_doc = json.loads(
+            formatter.format_session_json("sess`md", audit.entries(), session.evidence_ledger, verification)
+        )
+        self.assertEqual("sess`md", session_doc["sessionId"])
+        self.assertEqual(1, len(session_doc["events"]))
+        self.assertEqual(1, len(session_doc["evidence"]))
+        self.assertEqual("[REDACTED]", session_doc["evidence"][0]["facts"]["token"])
+        self.assertFalse(session_doc["verification"]["verified"])
+        self.assertEqual(1, len(session_doc["verification"]["failures"]))
+
+    def test_bound_parameter_rejects_bool_for_int_and_preserves_handler_error_on_listener_failure(self) -> None:
+        def failing_listener(_event) -> None:
+            raise KeyError("listener broken")
+
+        session = ToolSession(
+            bound_parameters={"accountId": 1},
+            listeners=[failing_listener],
+        )
+        session.register_tool(
+            ToolPolicy(name="get_account", bound_parameters=("accountId",), max_calls=5),
+            lambda args: ToolExecutionOutcome.completed({"accountId": args["accountId"]}),
+        )
+        session.register_tool(
+            ToolPolicy(name="crash_tool", max_calls=2),
+            lambda args: (_ for _ in ()).throw(ValueError("original handler failure")),
+        )
+
+        with self.assertRaises(ValueError) as err_ctx:
+            session.execute("crash_tool", {})
+        self.assertEqual("original handler failure", str(err_ctx.exception))
+
+        clean_session = ToolSession(bound_parameters={"accountId": 1})
+        clean_session.register_tool(
+            ToolPolicy(name="get_account", bound_parameters=("accountId",), max_calls=5),
+            lambda args: ToolExecutionOutcome.completed({"accountId": args["accountId"]}),
+        )
+        with self.assertRaises(GuardrailError) as bool_ctx:
+            clean_session.execute("get_account", {"accountId": True})
+        self.assertEqual(ViolationCode.SCOPE_VIOLATION, bool_ctx.exception.violation.code)
+
+        ok = clean_session.execute("get_account", {"accountId": 1})
+        self.assertEqual(ToolExecutionStatus.COMPLETED, ok.status)
+
 
 if __name__ == "__main__":
     unittest.main()

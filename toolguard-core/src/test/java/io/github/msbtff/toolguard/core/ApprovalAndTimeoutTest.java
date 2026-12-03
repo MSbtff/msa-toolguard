@@ -315,4 +315,130 @@ class ApprovalAndTimeoutTest {
         assertThrows(IllegalArgumentException.class, () -> ToolPolicy.builder("bad_t").executionTimeout(Duration.ZERO));
         assertThrows(IllegalArgumentException.class, () -> ToolSession.builder().sessionTimeout(Duration.ofMillis(-1)));
     }
+
+    @Test
+    void preservesSingleUseGrantOnBudgetExceededAndReplaysCompletedAcrossRestartWithoutReapproval() {
+        MutableClock clock = new MutableClock(Instant.parse("2026-12-03T00:00:00Z"));
+        InMemoryToolExecutionStore store = new InMemoryToolExecutionStore(100, Duration.ofHours(24), clock);
+        InMemoryApprovalGate gate = new InMemoryApprovalGate(clock);
+        AtomicInteger calls = new AtomicInteger(0);
+
+        ToolPolicy readPolicy = ToolPolicy.builder("read_item")
+            .accessLevel(AccessLevel.READ_ONLY)
+            .maxCalls(5)
+            .build();
+        ToolPolicy approvePolicy = ToolPolicy.builder("refund_payment")
+            .accessLevel(AccessLevel.MUTATING)
+            .maxCalls(5)
+            .boundParameters("accountId")
+            .requireApproval(true)
+            .build();
+
+        gate.grant("acct-b", "refund_payment", Map.of("accountId", 7L, "amount", 500L), "ops", Duration.ofMinutes(5));
+
+        ToolSession exhaustedSession = ToolSession.builder()
+            .scopeKey("acct-b")
+            .maxAccessLevel(AccessLevel.MUTATING)
+            .maxTotalCalls(1)
+            .bindParameter("accountId", 7L)
+            .executionStore(store)
+            .approvalGate(gate)
+            .clock(clock)
+            .registerTool(readPolicy, args -> ToolExecutionOutcome.completed(Map.of("ok", true)))
+            .registerTool(approvePolicy, args -> {
+                calls.incrementAndGet();
+                return ToolExecutionOutcome.completed(Map.of("refunded", true));
+            })
+            .build();
+
+        exhaustedSession.execute("read_item", Map.of());
+        GuardrailException budgetBlocked = assertThrows(
+            GuardrailException.class,
+            () -> exhaustedSession.execute("refund_payment", Map.of("amount", 500L), "req-budget-1")
+        );
+        assertEquals(ViolationCode.CALL_BUDGET_EXCEEDED, budgetBlocked.violation().code());
+        assertEquals(0, calls.get());
+
+        ToolSession activeSession = ToolSession.builder()
+            .scopeKey("acct-b")
+            .maxAccessLevel(AccessLevel.MUTATING)
+            .bindParameter("accountId", 7L)
+            .executionStore(store)
+            .approvalGate(gate)
+            .clock(clock)
+            .registerTool(approvePolicy, args -> {
+                calls.incrementAndGet();
+                return ToolExecutionOutcome.completed(Map.of("refunded", true, "amount", args.get("amount")));
+            })
+            .build();
+
+        ToolExecutionOutcome first = activeSession.execute("refund_payment", Map.of("amount", 500L), "req-budget-1");
+        assertEquals(ToolExecutionStatus.COMPLETED, first.status());
+        assertFalse(first.replayed());
+        assertEquals(1, calls.get());
+
+        clock.advance(Duration.ofMinutes(10));
+
+        ToolSession restartedSession = ToolSession.builder()
+            .scopeKey("acct-b")
+            .maxAccessLevel(AccessLevel.MUTATING)
+            .bindParameter("accountId", 7L)
+            .executionStore(store)
+            .approvalGate(ApprovalGate.DENY_ALL)
+            .clock(clock)
+            .registerTool(approvePolicy, args -> {
+                throw new AssertionError("must not invoke downstream on completed replay");
+            })
+            .build();
+
+        GuardrailException conflict = assertThrows(
+            GuardrailException.class,
+            () -> restartedSession.execute("refund_payment", Map.of("amount", 999L), "req-budget-1")
+        );
+        assertEquals(ViolationCode.IDEMPOTENCY_CONFLICT, conflict.violation().code());
+        assertEquals(0, restartedSession.totalCallCount());
+
+        ToolExecutionOutcome replayed = restartedSession.execute("refund_payment", Map.of("amount", 500L), "req-budget-1");
+        assertTrue(replayed.replayed());
+        assertEquals(ToolExecutionStatus.COMPLETED, replayed.status());
+        assertEquals(500L, replayed.facts().get("amount"));
+        assertTrue(replayed.evidenceId() != null && restartedSession.evidenceLedger().hasCompletedTool("refund_payment"));
+
+        GuardrailException newReqBlocked = assertThrows(
+            GuardrailException.class,
+            () -> restartedSession.execute("refund_payment", Map.of("amount", 500L), "req-budget-2")
+        );
+        assertEquals(ViolationCode.APPROVAL_REQUIRED, newReqBlocked.violation().code());
+    }
+
+    @Test
+    void enforcesInMemoryApprovalGateCapacityBoundsAndExpirationPruning() {
+        MutableClock clock = new MutableClock(Instant.parse("2026-12-03T01:00:00Z"));
+        assertThrows(IllegalArgumentException.class, () -> new InMemoryApprovalGate(0, clock));
+
+        InMemoryApprovalGate gate = new InMemoryApprovalGate(2, clock);
+        String g1 = gate.grant("s", "t", Map.of("k", 1), "ops", Duration.ofSeconds(10));
+        String g2 = gate.grant("s", "t", Map.of("k", 2), "ops", Duration.ofMinutes(5));
+        assertEquals(2, gate.size());
+
+        clock.advance(Duration.ofSeconds(11));
+        assertEquals(1, gate.pruneExpired());
+        assertEquals(1, gate.size());
+        assertFalse(gate.revoke(g1));
+
+        String g3 = gate.grant("s", "t", Map.of("k", 3), "ops", Duration.ofMinutes(5));
+        assertTrue(gate.check(new ApprovalRequest("s1", "s", "t", "r2", CanonicalDigest.sha256(Map.of("k", 2)), Map.of("k", 2))).approved());
+
+        String g4 = gate.grant("s", "t", Map.of("k", 4), "ops", Duration.ofMinutes(5));
+        assertEquals(2, gate.size());
+        assertFalse(gate.revoke(g2));
+        assertTrue(gate.check(new ApprovalRequest("s1", "s", "t", "r3", CanonicalDigest.sha256(Map.of("k", 3)), Map.of("k", 3))).approved());
+        assertTrue(gate.check(new ApprovalRequest("s1", "s", "t", "r4", CanonicalDigest.sha256(Map.of("k", 4)), Map.of("k", 4))).approved());
+        assertTrue(g3.startsWith("apr-") && g4.startsWith("apr-"));
+
+        gate.grant("s", "t", Map.of("k", 5), "ops", Duration.ofMinutes(5));
+        gate.grant("s", "t", Map.of("k", 6), "ops", Duration.ofMinutes(5));
+        gate.grant("s", "t", Map.of("k", 7), "ops", Duration.ofMinutes(5));
+        assertEquals(2, gate.size());
+    }
 }

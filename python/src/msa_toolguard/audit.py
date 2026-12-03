@@ -68,6 +68,37 @@ class AuditLogFormatter:
         payload["facts"] = self.redact(payload["facts"])
         return json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
 
+    def format_session_json(
+        self,
+        session_id: str,
+        entries: list[AuditEntry],
+        ledger: EvidenceLedger,
+        verification: VerificationResult | None = None,
+    ) -> str:
+        root: dict[str, Any] = {
+            "sessionId": session_id,
+            "events": [self.format_event_dict(entry.event, entry.timestamp) for entry in entries],
+            "evidence": [
+                {**record.to_contract_dict(), "facts": self.redact(record.facts)}
+                for record in ledger.all()
+            ],
+        }
+        if verification is not None:
+            root["verification"] = {
+                "verified": verification.verified,
+                "failures": [
+                    {
+                        "code": failure.code,
+                        "message": failure.message,
+                        "repairHint": failure.repair_hint,
+                    }
+                    for failure in verification.failures
+                ],
+            }
+        else:
+            root["verification"] = None
+        return json.dumps(root, separators=(",", ":"), ensure_ascii=False)
+
     def format_session_markdown(
         self,
         session_id: str,
@@ -79,7 +110,7 @@ class AuditLogFormatter:
         blocked_count = len(entries) - allowed_count
         replayed_count = sum(1 for item in entries if item.event.replayed)
         lines = [
-            f"## ToolGuard Audit Report (`{session_id}`)",
+            f"## ToolGuard Audit Report (`{self._escape_inline(session_id)}`)",
             "",
             f"- **Total Tool Calls**: {len(entries)} (Allowed: {allowed_count}, Blocked: {blocked_count}, Replayed: {replayed_count})",
             f"- **Evidence Records**: {len(ledger.all())}",
@@ -92,29 +123,54 @@ class AuditLogFormatter:
             lines.append("_No tool invocations recorded._")
         else:
             lines.append("| Timestamp | Tool | Allowed | Status / Violation | Replayed | Elapsed (ms) |")
-            lines.append("|---|---|---|---|---|---|".rstrip("|"))
+            lines.append("|---|---|---|---|---|---|")
             for item in entries:
                 ev = item.event
-                code = ev.status.value if ev.allowed and ev.status else (ev.violation_code.value if ev.violation_code else "BLOCKED")
+                code = (
+                    ev.status.value
+                    if ev.allowed and ev.status
+                    else ("-" if ev.allowed else (ev.violation_code.value if ev.violation_code else "BLOCKED"))
+                )
                 ts = item.timestamp.isoformat().replace("+00:00", "Z")
                 lines.append(
-                    f"| {ts} | `{ev.tool_name}` | {'YES' if ev.allowed else 'NO'} | {code} | "
-                    f"{'YES' if ev.replayed else 'NO'} | {ev.elapsed_ms:.3f} |"
+                    f"| {ts} | `{self._escape_cell(ev.tool_name)}` | {'YES' if ev.allowed else 'NO'} "
+                    f"| {self._escape_cell(code)} | {'YES' if ev.replayed else 'NO'} | {ev.elapsed_ms:.3f} |"
                 )
         lines.extend(["", "### Evidence Ledger", ""])
         records = ledger.all()
         if not records:
             lines.append("_No evidence recorded._")
         else:
-            lines.append("| Evidence ID | Tool | Status | Digest (prefix) | Facts |")
-            lines.append("|---|---|---|---|---|")
+            lines.append("| Evidence ID | Tool | Status | Request ID | Digest (prefix) | Facts |")
+            lines.append("|---|---|---|---|---|---|")
             for record in records:
                 facts_json = json.dumps(self.redact(record.facts), separators=(",", ":"), ensure_ascii=False)
+                req_cell = "-" if record.request_id is None else f"`{self._escape_cell(record.request_id)}`"
                 lines.append(
-                    f"| `{record.evidence_id}` | `{record.tool_name}` | {record.status.value} | "
-                    f"`{record.digest[:12]}` | `{facts_json}` |"
+                    f"| `{self._escape_cell(record.evidence_id)}` | `{self._escape_cell(record.tool_name)}` "
+                    f"| {record.status.value} | {req_cell} | `{record.digest[:12]}` "
+                    f"| `{self._escape_cell(facts_json)}` |"
                 )
+        if verification is not None and not verification.verified:
+            lines.extend(["", "### Verification Failures", ""])
+            for failure in verification.failures:
+                line = f"- **{self._escape_inline(failure.code)}**: {failure.message}"
+                if failure.repair_hint.strip():
+                    line += f" _(Repair: {failure.repair_hint})_"
+                lines.append(line)
         return "\n".join(lines) + "\n"
+
+    @staticmethod
+    def _escape_cell(value: str | None) -> str:
+        if value is None:
+            return ""
+        return value.replace("|", "\\|").replace("\n", " ").replace("\r", " ")
+
+    @staticmethod
+    def _escape_inline(value: str | None) -> str:
+        if value is None:
+            return ""
+        return value.replace("`", "'").replace("\n", " ")
 
 
 class AuditTrailListener:

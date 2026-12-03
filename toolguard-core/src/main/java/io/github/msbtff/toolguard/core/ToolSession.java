@@ -123,54 +123,39 @@ public final class ToolSession {
                 ? CanonicalDigest.sha256(resolvedArgs)
                 : null;
 
-            if (needsApproval) {
-                ApprovalDecision decision = Objects.requireNonNull(
-                    approvalGate.check(new ApprovalRequest(
-                        sessionId,
-                        scopeKey,
-                        safeToolName,
-                        normalizedRequestId,
-                        payloadDigest,
-                        resolvedArgs
-                    )),
-                    "approvalGate returned null ApprovalDecision"
-                );
-                if (!decision.approved()) {
-                    String message = decision.reason().isBlank()
-                        ? "Tool '" + safeToolName + "' requires explicit approval"
-                        : decision.reason();
-                    String hint = decision.approvalId() != null && !decision.approvalId().isBlank()
-                        ? "Await approval '" + decision.approvalId() + "' for payloadDigest=" + payloadDigest
-                        : "Obtain explicit approval for payloadDigest=" + payloadDigest + " before retrying '" + safeToolName + "'.";
-                    throw deny(ViolationCode.APPROVAL_REQUIRED, safeToolName, message, hint);
-                }
-            }
-
             checkAndIncrementBudgets(policy);
             budgetReserved = true;
 
             ToolPolicy activePolicy = policy;
             ToolExecutionOutcome outcome;
             if (normalizedRequestId != null) {
-                outcome = executionStore.executeIdempotent(
+                Optional<ToolExecutionOutcome> replayed = executionStore.findReplayedOutcome(
                     scopeKey,
                     safeToolName,
                     normalizedRequestId,
-                    payloadDigest,
-                    () -> invokeAndRecord(activePolicy, registered.handler(), resolvedArgs, normalizedRequestId)
+                    payloadDigest
                 );
-                if (outcome.replayed() || outcome.evidenceId() == null) {
-                    EvidenceRecord synced = evidenceLedger.recordReplayed(
-                        outcome.evidenceId(),
-                        activePolicy.evidencePrefix(),
-                        activePolicy.name(),
-                        outcome.status(),
+                if (replayed.isPresent()) {
+                    outcome = syncReplayedEvidence(activePolicy, normalizedRequestId, replayed.get());
+                } else {
+                    if (needsApproval) {
+                        enforceApproval(safeToolName, normalizedRequestId, payloadDigest, resolvedArgs);
+                    }
+                    outcome = executionStore.executeIdempotent(
+                        scopeKey,
+                        safeToolName,
                         normalizedRequestId,
-                        outcome.facts()
+                        payloadDigest,
+                        () -> invokeAndRecord(activePolicy, registered.handler(), resolvedArgs, normalizedRequestId)
                     );
-                    outcome = outcome.withEvidence(synced.evidenceId(), normalizedRequestId);
+                    if (outcome.replayed() || outcome.evidenceId() == null) {
+                        outcome = syncReplayedEvidence(activePolicy, normalizedRequestId, outcome);
+                    }
                 }
             } else {
+                if (needsApproval) {
+                    enforceApproval(safeToolName, null, payloadDigest, resolvedArgs);
+                }
                 outcome = invokeAndRecord(activePolicy, registered.handler(), resolvedArgs, null);
             }
 
@@ -214,6 +199,50 @@ public final class ToolSession {
             }
             throw unexpected;
         }
+    }
+
+    private void enforceApproval(
+        String safeToolName,
+        String normalizedRequestId,
+        String payloadDigest,
+        Map<String, Object> resolvedArgs
+    ) {
+        ApprovalDecision decision = Objects.requireNonNull(
+            approvalGate.check(new ApprovalRequest(
+                sessionId,
+                scopeKey,
+                safeToolName,
+                normalizedRequestId,
+                payloadDigest,
+                resolvedArgs
+            )),
+            "approvalGate returned null ApprovalDecision"
+        );
+        if (!decision.approved()) {
+            String message = decision.reason().isBlank()
+                ? "Tool '" + safeToolName + "' requires explicit approval"
+                : decision.reason();
+            String hint = decision.approvalId() != null && !decision.approvalId().isBlank()
+                ? "Await approval '" + decision.approvalId() + "' for payloadDigest=" + payloadDigest
+                : "Obtain explicit approval for payloadDigest=" + payloadDigest + " before retrying '" + safeToolName + "'.";
+            throw deny(ViolationCode.APPROVAL_REQUIRED, safeToolName, message, hint);
+        }
+    }
+
+    private ToolExecutionOutcome syncReplayedEvidence(
+        ToolPolicy policy,
+        String requestId,
+        ToolExecutionOutcome outcome
+    ) {
+        EvidenceRecord synced = evidenceLedger.recordReplayed(
+            outcome.evidenceId(),
+            policy.evidencePrefix(),
+            policy.name(),
+            outcome.status(),
+            requestId,
+            outcome.facts()
+        );
+        return outcome.withEvidence(synced.evidenceId(), requestId);
     }
 
     private ToolExecutionOutcome invokeAndRecord(
@@ -322,7 +351,7 @@ public final class ToolSession {
                     "Ensure the host session binds '" + boundKey + "' before invoking this tool.");
             }
             Object expected = boundParameters.get(boundKey);
-            if (resolved.containsKey(boundKey) && !Objects.equals(resolved.get(boundKey), expected)) {
+            if (resolved.containsKey(boundKey) && !boundValuesEqual(resolved.get(boundKey), expected)) {
                 throw deny(ViolationCode.SCOPE_VIOLATION, policy.name(),
                     "Parameter '" + boundKey + "' is host-bound and cannot be overridden by the agent",
                     "Omit '" + boundKey + "' or pass only the host-bound scope value.");
@@ -330,6 +359,23 @@ public final class ToolSession {
             resolved.put(boundKey, expected);
         }
         return Collections.unmodifiableMap(resolved);
+    }
+
+    private static boolean boundValuesEqual(Object actual, Object expected) {
+        if (Objects.equals(actual, expected)) {
+            return true;
+        }
+        if (isIntegralNumber(actual) && isIntegralNumber(expected)) {
+            return ((Number) actual).longValue() == ((Number) expected).longValue();
+        }
+        return false;
+    }
+
+    private static boolean isIntegralNumber(Object value) {
+        return value instanceof Byte
+            || value instanceof Short
+            || value instanceof Integer
+            || value instanceof Long;
     }
 
     private String normalizeRequestId(ToolPolicy policy, String requestId) {

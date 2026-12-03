@@ -3,14 +3,26 @@ package io.github.msbtff.toolguard.spring.store;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
+import io.github.msbtff.toolguard.core.CanonicalJson;
+import io.github.msbtff.toolguard.core.GuardrailException;
+import io.github.msbtff.toolguard.core.ToolExecutionOutcome;
+import io.github.msbtff.toolguard.core.ToolExecutionStatus;
+import io.github.msbtff.toolguard.core.ViolationCode;
 import io.github.msbtff.toolguard.spring.ToolGuardProperties;
 import java.sql.SQLException;
 import java.sql.SQLTimeoutException;
 import java.time.Duration;
+import java.util.Map;
+import java.util.Optional;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.ValueOperations;
 
 @Tag("unit")
 class StoreSafetyUnitTest {
@@ -68,5 +80,47 @@ class StoreSafetyUnitTest {
         assertEquals(500, props.getStore().getInMemory().getMaxEntries());
         assertEquals(Duration.ofMinutes(30), props.getStore().getInMemory().getEntryTtl());
         assertEquals(Duration.ofSeconds(3), props.getStore().getJdbc().getLockTimeout());
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void redisFindReplayedOutcomeHandlesReplayConflictPendingAndMissing() {
+        StringRedisTemplate template = mock(StringRedisTemplate.class);
+        ValueOperations<String, String> valueOps = mock(ValueOperations.class);
+        when(template.opsForValue()).thenReturn(valueOps);
+
+        RedisToolExecutionStore store = new RedisToolExecutionStore(template);
+        String keyHash = RedisToolExecutionStore.compositeKeyHash("acct-r", "retry_disposal", "req-r-1");
+        String stateKey = RedisToolExecutionStore.DEFAULT_KEY_PREFIX + "state:" + keyHash;
+
+        when(valueOps.get(stateKey)).thenReturn(null);
+        assertTrue(store.findReplayedOutcome("acct-r", "retry_disposal", "req-r-1", "digest-1").isEmpty());
+
+        String pendingJson = CanonicalJson.stringify(Map.of(
+            "payloadDigest", "digest-1",
+            "status", "PENDING",
+            "facts", Map.of()
+        ));
+        when(valueOps.get(stateKey)).thenReturn(pendingJson);
+        assertTrue(store.findReplayedOutcome("acct-r", "retry_disposal", "req-r-1", "digest-1").isEmpty());
+
+        String completedJson = CanonicalJson.stringify(Map.of(
+            "payloadDigest", "digest-1",
+            "status", "COMPLETED",
+            "evidenceId", "E1",
+            "facts", Map.of("movementId", 42L)
+        ));
+        when(valueOps.get(stateKey)).thenReturn(completedJson);
+        Optional<ToolExecutionOutcome> replayed = store.findReplayedOutcome("acct-r", "retry_disposal", "req-r-1", "digest-1");
+        assertTrue(replayed.isPresent());
+        assertTrue(replayed.get().replayed());
+        assertEquals(ToolExecutionStatus.COMPLETED, replayed.get().status());
+        assertEquals(42L, replayed.get().facts().get("movementId"));
+
+        GuardrailException conflict = assertThrows(
+            GuardrailException.class,
+            () -> store.findReplayedOutcome("acct-r", "retry_disposal", "req-r-1", "digest-other")
+        );
+        assertEquals(ViolationCode.IDEMPOTENCY_CONFLICT, conflict.violation().code());
     }
 }

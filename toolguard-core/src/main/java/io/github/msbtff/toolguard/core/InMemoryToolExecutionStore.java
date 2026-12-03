@@ -6,6 +6,7 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.function.Supplier;
 
 /**
@@ -102,6 +103,37 @@ public final class InMemoryToolExecutionStore implements ToolExecutionStore {
                 return pending;
             }
         }
+    }
+
+    @Override
+    public Optional<ToolExecutionOutcome> findReplayedOutcome(
+        String scopeKey,
+        String toolName,
+        String requestId,
+        String payloadDigest
+    ) {
+        Objects.requireNonNull(scopeKey, "scopeKey");
+        Objects.requireNonNull(toolName, "toolName");
+        Objects.requireNonNull(requestId, "requestId");
+        Objects.requireNonNull(payloadDigest, "payloadDigest");
+
+        ExecutionKey key = new ExecutionKey(scopeKey, toolName, requestId);
+        StoredExecution existing = getNonExpired(key, clock.millis());
+        if (existing == null) {
+            return Optional.empty();
+        }
+        if (!existing.payloadDigest().equals(payloadDigest)) {
+            throw new GuardrailException(new GuardrailViolation(
+                ViolationCode.IDEMPOTENCY_CONFLICT,
+                toolName,
+                "requestId '" + requestId + "' was already used with different arguments",
+                "Use the exact same arguments when retrying requestId '" + requestId + "', or generate a new requestId."
+            ));
+        }
+        if (existing.outcome().status() != ToolExecutionStatus.PENDING) {
+            return Optional.of(existing.outcome().asReplayed());
+        }
+        return Optional.empty();
     }
 
     public int size() {

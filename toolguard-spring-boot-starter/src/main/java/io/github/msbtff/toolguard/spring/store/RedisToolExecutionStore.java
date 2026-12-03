@@ -157,6 +157,37 @@ public final class RedisToolExecutionStore implements ToolExecutionStore {
         return Optional.of(deserialize(raw).toOutcome(requestId, false));
     }
 
+    @Override
+    public Optional<ToolExecutionOutcome> findReplayedOutcome(
+        String scopeKey,
+        String toolName,
+        String requestId,
+        String payloadDigest
+    ) {
+        Objects.requireNonNull(scopeKey, "scopeKey");
+        Objects.requireNonNull(toolName, "toolName");
+        Objects.requireNonNull(requestId, "requestId");
+        Objects.requireNonNull(payloadDigest, "payloadDigest");
+        String stateKey = keyPrefix + "state:" + compositeKeyHash(scopeKey, toolName, requestId);
+        String raw = redisTemplate.opsForValue().get(stateKey);
+        if (raw == null) {
+            return Optional.empty();
+        }
+        StoredRecord existing = deserialize(raw);
+        if (!existing.payloadDigest().equals(payloadDigest)) {
+            throw new GuardrailException(new GuardrailViolation(
+                ViolationCode.IDEMPOTENCY_CONFLICT,
+                toolName,
+                "requestId '" + requestId + "' was already used with different arguments",
+                "Use the exact same arguments when retrying requestId '" + requestId + "', or generate a new requestId."
+            ));
+        }
+        if (existing.status() != ToolExecutionStatus.PENDING) {
+            return Optional.of(existing.toOutcome(requestId, true));
+        }
+        return Optional.empty();
+    }
+
     static String compositeKeyHash(String scopeKey, String toolName, String requestId) {
         String canonical = CanonicalJson.stringify(List.of(scopeKey, toolName, requestId));
         try {
