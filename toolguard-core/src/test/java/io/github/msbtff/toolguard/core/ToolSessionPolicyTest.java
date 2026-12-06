@@ -247,4 +247,58 @@ class ToolSessionPolicyTest {
         );
         assertEquals(ViolationCode.SCOPE_VIOLATION, wrongType.violation().code());
     }
+
+    @Test
+    void denyRulesInspectNestedForbiddenKeysAndValidateBigDecimalAndBigIntegerRanges() {
+        ToolSession session = ToolSession.builder()
+            .maxAccessLevel(AccessLevel.READ_ONLY)
+            .registerTool(
+                ToolPolicy.builder("nested_search")
+                    .maxCalls(10)
+                    .denyRule(DenyRules.forbidKeys(Set.of("authorization", "api_key")))
+                    .denyRule(DenyRules.integerRange("page", 0, 10))
+                    .build(),
+                args -> ToolExecutionOutcome.completed(Map.of("ok", true))
+            )
+            .build();
+
+        GuardrailException nestedMap = assertThrows(
+            GuardrailException.class,
+            () -> session.execute("nested_search", Map.of("headers", Map.of("Authorization", "Bearer x")))
+        );
+        assertEquals(ViolationCode.POLICY_DENIED, nestedMap.violation().code());
+        assertTrue(nestedMap.violation().message().contains("headers.Authorization"));
+
+        GuardrailException nestedList = assertThrows(
+            GuardrailException.class,
+            () -> session.execute("nested_search", Map.of("items", List.of(Map.of("api_key", "sk-1"))))
+        );
+        assertEquals(ViolationCode.POLICY_DENIED, nestedList.violation().code());
+        assertTrue(nestedList.violation().message().contains("items[0].api_key"));
+
+        GuardrailException nestedArray = assertThrows(
+            GuardrailException.class,
+            () -> session.execute("nested_search", Map.of("arr", new Object[] { Map.of(" API_KEY ", "sk-2") }))
+        );
+        assertEquals(ViolationCode.POLICY_DENIED, nestedArray.violation().code());
+
+        GuardrailException fractionalDecimal = assertThrows(
+            GuardrailException.class,
+            () -> session.execute("nested_search", Map.of("page", new java.math.BigDecimal("1.5")))
+        );
+        assertEquals(ViolationCode.POLICY_DENIED, fractionalDecimal.violation().code());
+        assertTrue(fractionalDecimal.violation().message().contains("must be an integer"));
+
+        GuardrailException hugeBigInt = assertThrows(
+            GuardrailException.class,
+            () -> session.execute("nested_search", Map.of("page", java.math.BigInteger.valueOf(Long.MAX_VALUE).add(java.math.BigInteger.ONE)))
+        );
+        assertEquals(ViolationCode.POLICY_DENIED, hugeBigInt.violation().code());
+
+        ToolExecutionOutcome exactDecimal = session.execute("nested_search", Map.of("page", new java.math.BigDecimal("5.00")));
+        assertEquals(ToolExecutionStatus.COMPLETED, exactDecimal.status());
+
+        ToolExecutionOutcome exactBigInt = session.execute("nested_search", Map.of("page", java.math.BigInteger.valueOf(3)));
+        assertEquals(ToolExecutionStatus.COMPLETED, exactBigInt.status());
+    }
 }

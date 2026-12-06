@@ -256,4 +256,48 @@ class MariaDbToolExecutionStoreIntegrationTest {
             assertEquals(ToolExecutionStatus.COMPLETED, holder.get(5, TimeUnit.SECONDS).status());
         }
     }
+
+    @Test
+    void jdbcApprovalGatePersistsAndAtomicallyConsumesOnMariaDb() throws Exception {
+        JdbcApprovalGate gate = new JdbcApprovalGate(
+            dataSource,
+            "toolguard_maria_approvals",
+            Clock.systemUTC(),
+            true,
+            Duration.ofSeconds(5),
+            Duration.ofMinutes(10)
+        );
+        gate.initializeSchema();
+
+        int concurrency = 16;
+        Map<String, Object> args = Map.of("qty", 99L);
+        String digest = io.github.msbtff.toolguard.core.CanonicalDigest.sha256(args);
+        var ticket = gate.requestApproval(
+            new io.github.msbtff.toolguard.core.ApprovalRequest("s-m", "acct-m-apr", "dispose_m", "r-m", digest, args),
+            Duration.ofMinutes(5)
+        );
+        assertEquals(1, gate.listPending("acct-m-apr").size());
+        gate.approveTicket(ticket.approvalId(), "ops-maria", Duration.ofMinutes(5));
+
+        CyclicBarrier barrier = new CyclicBarrier(concurrency);
+        try (ExecutorService pool = Executors.newFixedThreadPool(concurrency)) {
+            List<Future<Boolean>> futures = new ArrayList<>();
+            for (int i = 0; i < concurrency; i++) {
+                final String reqId = "req-m-race-" + i;
+                futures.add(pool.submit(() -> {
+                    barrier.await(10, TimeUnit.SECONDS);
+                    return gate.check(new io.github.msbtff.toolguard.core.ApprovalRequest(
+                        "s-" + reqId, "acct-m-apr", "dispose_m", reqId, digest, args
+                    )).approved();
+                }));
+            }
+            long winners = 0;
+            for (Future<Boolean> f : futures) {
+                if (f.get(15, TimeUnit.SECONDS)) {
+                    winners++;
+                }
+            }
+            assertEquals(1L, winners);
+        }
+    }
 }

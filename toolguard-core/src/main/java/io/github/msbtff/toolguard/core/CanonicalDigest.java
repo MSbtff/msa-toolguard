@@ -5,10 +5,13 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
 
-final class CanonicalDigest {
+/**
+ * Deterministic SHA-256 canonical JSON digest utility shared across policies, approvals, and stores.
+ */
+public final class CanonicalDigest {
     private CanonicalDigest() {}
 
-    static String sha256(Object value) {
+    public static String sha256(Object value) {
         String canonical = CanonicalJson.stringifySorted(value);
         try {
             MessageDigest digest = MessageDigest.getInstance("SHA-256");

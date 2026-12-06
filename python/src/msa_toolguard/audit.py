@@ -61,12 +61,12 @@ class AuditLogFormatter:
         }
 
     def format_event_json(self, event: ToolExecutionEvent, timestamp: datetime) -> str:
-        return json.dumps(self.format_event_dict(event, timestamp), separators=(",", ":"), ensure_ascii=False)
+        return json.dumps(self.format_event_dict(event, timestamp), separators=(",", ":"), ensure_ascii=False, allow_nan=False)
 
     def format_evidence_json(self, record: EvidenceRecord) -> str:
         payload = record.to_contract_dict()
         payload["facts"] = self.redact(payload["facts"])
-        return json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+        return json.dumps(payload, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
 
     def format_session_json(
         self,
@@ -97,7 +97,7 @@ class AuditLogFormatter:
             }
         else:
             root["verification"] = None
-        return json.dumps(root, separators=(",", ":"), ensure_ascii=False)
+        return json.dumps(root, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
 
     def format_session_markdown(
         self,
@@ -144,7 +144,7 @@ class AuditLogFormatter:
             lines.append("| Evidence ID | Tool | Status | Request ID | Digest (prefix) | Facts |")
             lines.append("|---|---|---|---|---|---|")
             for record in records:
-                facts_json = json.dumps(self.redact(record.facts), separators=(",", ":"), ensure_ascii=False)
+                facts_json = json.dumps(self.redact(record.facts), separators=(",", ":"), ensure_ascii=False, allow_nan=False)
                 req_cell = "-" if record.request_id is None else f"`{self._escape_cell(record.request_id)}`"
                 lines.append(
                     f"| `{self._escape_cell(record.evidence_id)}` | `{self._escape_cell(record.tool_name)}` "

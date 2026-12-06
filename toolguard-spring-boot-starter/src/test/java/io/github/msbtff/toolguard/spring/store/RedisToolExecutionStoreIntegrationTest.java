@@ -284,4 +284,81 @@ class RedisToolExecutionStoreIntegrationTest {
                 assertTrue(second.replayed());
             });
     }
+
+    @Test
+    void redisApprovalGateSupportsHitlTicketsAndAtomicSingleUseUnder16Threads() throws Exception {
+        RedisApprovalGate gate = new RedisApprovalGate(
+            redisTemplate,
+            "toolguard:test:apr:",
+            java.time.Clock.systemUTC(),
+            Duration.ofMinutes(10)
+        );
+        ToolPolicy policy = ToolPolicy.builder("refund_redis")
+            .accessLevel(AccessLevel.MUTATING)
+            .maxCalls(5)
+            .requireApproval(true)
+            .build();
+        ToolSession session = ToolSession.builder()
+            .scopeKey("acct-r-apr")
+            .maxAccessLevel(AccessLevel.MUTATING)
+            .approvalGate(gate)
+            .registerTool(policy, args -> ToolExecutionOutcome.completed(Map.of("ok", true)))
+            .build();
+
+        Map<String, Object> args = Map.of("amount", 300L, "api_key", "redis-secret");
+        GuardrailException blocked = assertThrows(
+            GuardrailException.class,
+            () -> session.execute("refund_redis", args, "req-r-apr-1")
+        );
+        assertEquals(ViolationCode.APPROVAL_REQUIRED, blocked.violation().code());
+
+        var pending = gate.listPending("acct-r-apr");
+        assertEquals(1, pending.size());
+        assertEquals("[REDACTED]", pending.get(0).arguments().get("api_key"));
+        assertTrue(blocked.violation().repairHint().contains(pending.get(0).approvalId()));
+
+        var approved = gate.approveTicket(pending.get(0).approvalId(), "ops-redis", Duration.ofMinutes(5));
+        assertEquals(io.github.msbtff.toolguard.core.ApprovalTicketStatus.APPROVED, approved.status());
+        assertEquals(0, gate.listPending("acct-r-apr").size());
+
+        ToolExecutionOutcome done = session.execute("refund_redis", args, "req-r-apr-1");
+        assertEquals(ToolExecutionStatus.COMPLETED, done.status());
+
+        var toReject = gate.requestApproval(
+            new io.github.msbtff.toolguard.core.ApprovalRequest(
+                "s-rej", "acct-r-apr", "refund_redis", "req-r-rej",
+                io.github.msbtff.toolguard.core.CanonicalDigest.sha256(Map.of("amount", 999L)),
+                Map.of("amount", 999L)
+            ),
+            Duration.ofMinutes(5)
+        );
+        var rejected = gate.rejectTicket(toReject.approvalId(), "sec-redis", "too large");
+        assertEquals(io.github.msbtff.toolguard.core.ApprovalTicketStatus.REJECTED, rejected.status());
+        assertFalse(gate.revoke(toReject.approvalId()));
+
+        int concurrency = 16;
+        Map<String, Object> raceArgs = Map.of("amount", 555L);
+        String digest = io.github.msbtff.toolguard.core.CanonicalDigest.sha256(raceArgs);
+        gate.grantByDigest("acct-r-race", "refund_redis", digest, "ops-redis", Duration.ofMinutes(5));
+        CyclicBarrier barrier = new CyclicBarrier(concurrency);
+        try (ExecutorService pool = Executors.newFixedThreadPool(concurrency)) {
+            List<Future<Boolean>> futures = new ArrayList<>();
+            for (int i = 0; i < concurrency; i++) {
+                final String reqId = "req-r-race-" + i;
+                futures.add(pool.submit(() -> {
+                    barrier.await(10, TimeUnit.SECONDS);
+                    return gate.check(new io.github.msbtff.toolguard.core.ApprovalRequest(
+                        "s-" + reqId, "acct-r-race", "refund_redis", reqId, digest, raceArgs
+                    )).approved();
+                }));
+            }
+            long winners = 0;
+            for (Future<Boolean> f : futures) {
+                if (f.get(15, TimeUnit.SECONDS)) {
+                    winners++;
+                }
+            }
+            assertEquals(1L, winners);
+        }
+    }
 }

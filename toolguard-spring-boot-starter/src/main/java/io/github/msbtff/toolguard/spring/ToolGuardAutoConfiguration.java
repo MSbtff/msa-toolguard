@@ -2,10 +2,13 @@ package io.github.msbtff.toolguard.spring;
 
 import io.github.msbtff.toolguard.core.ApprovalGate;
 import io.github.msbtff.toolguard.core.AuditLogFormatter;
+import io.github.msbtff.toolguard.core.InMemoryApprovalGate;
 import io.github.msbtff.toolguard.core.InMemoryToolExecutionStore;
 import io.github.msbtff.toolguard.core.ToolExecutionListener;
 import io.github.msbtff.toolguard.core.ToolExecutionStore;
+import io.github.msbtff.toolguard.spring.store.JdbcApprovalGate;
 import io.github.msbtff.toolguard.spring.store.JdbcToolExecutionStore;
+import io.github.msbtff.toolguard.spring.store.RedisApprovalGate;
 import io.github.msbtff.toolguard.spring.store.RedisToolExecutionStore;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.time.Clock;
@@ -134,6 +137,63 @@ public class ToolGuardAutoConfiguration {
         @ConditionalOnMissingBean(MicrometerToolExecutionListener.class)
         public MicrometerToolExecutionListener micrometerToolExecutionListener(MeterRegistry meterRegistry) {
             return new MicrometerToolExecutionListener(meterRegistry);
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnProperty(prefix = "toolguard.approval", name = "type", havingValue = "in-memory")
+    static class InMemoryApprovalConfiguration {
+        @Bean
+        @ConditionalOnMissingBean(ApprovalGate.class)
+        public ApprovalGate inMemoryApprovalGate(ToolGuardProperties properties) {
+            ToolGuardProperties.ApprovalProperties approval = properties.getApproval();
+            return new InMemoryApprovalGate(
+                approval.getInMemory().getMaxGrants(),
+                approval.getAutoPendingTicketTtl(),
+                Clock.systemUTC()
+            );
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnClass(DataSource.class)
+    @ConditionalOnProperty(prefix = "toolguard.approval", name = "type", havingValue = "jdbc")
+    static class JdbcApprovalConfiguration {
+        @Bean
+        @ConditionalOnBean(DataSource.class)
+        @ConditionalOnMissingBean(ApprovalGate.class)
+        public ApprovalGate jdbcApprovalGate(DataSource dataSource, ToolGuardProperties properties) {
+            ToolGuardProperties.ApprovalProperties approval = properties.getApproval();
+            ToolGuardProperties.ApprovalJdbcProperties jdbc = approval.getJdbc();
+            return new JdbcApprovalGate(
+                dataSource,
+                jdbc.getTableName(),
+                Clock.systemUTC(),
+                jdbc.isInitializeSchema(),
+                jdbc.getLockTimeout(),
+                approval.getAutoPendingTicketTtl()
+            );
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnClass(name = "org.springframework.data.redis.core.StringRedisTemplate")
+    @ConditionalOnProperty(prefix = "toolguard.approval", name = "type", havingValue = "redis")
+    static class RedisApprovalConfiguration {
+        @Bean
+        @ConditionalOnBean(StringRedisTemplate.class)
+        @ConditionalOnMissingBean(ApprovalGate.class)
+        public ApprovalGate redisApprovalGate(
+            StringRedisTemplate redisTemplate,
+            ToolGuardProperties properties
+        ) {
+            ToolGuardProperties.ApprovalProperties approval = properties.getApproval();
+            return new RedisApprovalGate(
+                redisTemplate,
+                approval.getRedis().getKeyPrefix(),
+                Clock.systemUTC(),
+                approval.getAutoPendingTicketTtl()
+            );
         }
     }
 }

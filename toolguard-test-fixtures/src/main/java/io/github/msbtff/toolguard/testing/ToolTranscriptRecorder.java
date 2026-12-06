@@ -75,7 +75,10 @@ public final class ToolTranscriptRecorder {
             }
         }
         return resolvedArgs -> {
-            Entry next = queue.pollFirst();
+            Entry next;
+            synchronized (queue) {
+                next = queue.pollFirst();
+            }
             if (next == null) {
                 throw new AssertionError("No remaining recorded replay entry for tool '" + toolName + "'");
             }
@@ -208,7 +211,7 @@ public final class ToolTranscriptRecorder {
             Map<String, Object> sanitized = new LinkedHashMap<>();
             for (Map.Entry<?, ?> entry : map.entrySet()) {
                 String key = String.valueOf(entry.getKey());
-                if (redactedKeys.contains(key.toLowerCase(Locale.ROOT))) {
+                if (redactedKeys.contains(key.trim().toLowerCase(Locale.ROOT))) {
                     sanitized.put(key, REDACTED);
                 } else {
                     sanitized.put(key, redactValue(entry.getValue(), redactedKeys));
