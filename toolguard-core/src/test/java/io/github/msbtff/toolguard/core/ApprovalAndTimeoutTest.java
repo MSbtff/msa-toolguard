@@ -441,4 +441,127 @@ class ApprovalAndTimeoutTest {
         gate.grant("s", "t", Map.of("k", 7), "ops", Duration.ofMinutes(5));
         assertEquals(2, gate.size());
     }
+
+    @Test
+    void supportsFullHitlApprovalTicketWorkflowWithAutoPendingRedactionAndPurge() {
+        MutableClock clock = new MutableClock(Instant.parse("2026-12-06T00:00:00Z"));
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> new InMemoryApprovalGate(10, Duration.ZERO, clock)
+        );
+        InMemoryApprovalGate factoryGate = InMemoryApprovalGate.withAutoPendingTickets(Duration.ofMinutes(5));
+        assertEquals(0, factoryGate.listPending(null).size());
+
+        InMemoryApprovalGate gate = new InMemoryApprovalGate(100, Duration.ofMinutes(10), clock);
+        ToolPolicy policy = ToolPolicy.builder("refund_payment")
+            .accessLevel(AccessLevel.MUTATING)
+            .maxCalls(5)
+            .requireApproval(true)
+            .build();
+        ToolSession session = ToolSession.builder()
+            .scopeKey("acct-ticket")
+            .maxAccessLevel(AccessLevel.MUTATING)
+            .approvalGate(gate)
+            .clock(clock)
+            .registerTool(policy, args -> ToolExecutionOutcome.completed(Map.of("amount", args.get("amount"))))
+            .build();
+
+        GuardrailException firstBlocked = assertThrows(
+            GuardrailException.class,
+            () -> session.execute(
+                "refund_payment",
+                Map.of("amount", 500L, "authorization", "Bearer super-secret"),
+                "req-t1"
+            )
+        );
+        assertEquals(ViolationCode.APPROVAL_REQUIRED, firstBlocked.violation().code());
+        assertTrue(firstBlocked.violation().repairHint().contains("Await approval 'apr-"));
+
+        List<ApprovalTicket> pendingList = gate.listPending("acct-ticket");
+        assertEquals(1, pendingList.size());
+        ApprovalTicket pendingTicket = pendingList.get(0);
+        assertEquals(ApprovalTicketStatus.PENDING, pendingTicket.status());
+        assertEquals("[REDACTED]", pendingTicket.arguments().get("authorization"));
+        assertFalse(pendingTicket.isExpiredAt(clock.instant()));
+
+        GuardrailException secondBlocked = assertThrows(
+            GuardrailException.class,
+            () -> session.execute(
+                "refund_payment",
+                Map.of("amount", 500L, "authorization", "Bearer super-secret"),
+                "req-t1"
+            )
+        );
+        assertTrue(secondBlocked.violation().repairHint().contains(pendingTicket.approvalId()));
+        assertEquals(1, gate.listPending(null).size());
+        assertEquals(0, gate.listPending("other-scope").size());
+
+        ApprovalTicket approved = gate.approveTicket(pendingTicket.approvalId(), "ops-lead", Duration.ofMinutes(5));
+        assertEquals(ApprovalTicketStatus.APPROVED, approved.status());
+        assertEquals("ops-lead", approved.approver());
+        assertEquals(0, gate.listPending("acct-ticket").size());
+        assertThrows(
+            IllegalStateException.class,
+            () -> gate.approveTicket(pendingTicket.approvalId(), "ops-lead", Duration.ofMinutes(5))
+        );
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> gate.approveTicket("apr-missing", "ops-lead", Duration.ofMinutes(5))
+        );
+
+        ToolExecutionOutcome done = session.execute(
+            "refund_payment",
+            Map.of("amount", 500L, "authorization", "Bearer super-secret"),
+            "req-t1"
+        );
+        assertEquals(ToolExecutionStatus.COMPLETED, done.status());
+        assertEquals(
+            ApprovalTicketStatus.CONSUMED,
+            gate.findTicket(pendingTicket.approvalId()).orElseThrow().status()
+        );
+
+        ApprovalRequest rejectReq = new ApprovalRequest(
+            "sess-r",
+            "acct-ticket",
+            "refund_payment",
+            "req-t2",
+            CanonicalDigest.sha256(Map.of("amount", 900L)),
+            Map.of("amount", 900L)
+        );
+        ApprovalTicket toReject = gate.requestApproval(rejectReq, Duration.ofMinutes(10));
+        ApprovalTicket rejected = gate.rejectTicket(toReject.approvalId(), "sec-lead", "policy violation");
+        assertEquals(ApprovalTicketStatus.REJECTED, rejected.status());
+        assertEquals("policy violation", rejected.reason());
+        assertFalse(gate.revoke(toReject.approvalId()));
+        assertThrows(
+            IllegalStateException.class,
+            () -> gate.rejectTicket(toReject.approvalId(), "sec-lead", "again")
+        );
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> gate.rejectTicket("apr-missing", "sec-lead", "missing")
+        );
+
+        ApprovalRequest expReq = new ApprovalRequest(
+            "sess-e",
+            "acct-ticket",
+            "refund_payment",
+            "req-t3",
+            CanonicalDigest.sha256(Map.of("amount", 700L)),
+            Map.of("amount", 700L)
+        );
+        ApprovalTicket expiring = gate.requestApproval(expReq, Duration.ofSeconds(10));
+        clock.advance(Duration.ofSeconds(20));
+        assertEquals(ApprovalTicketStatus.EXPIRED, gate.findTicket(expiring.approvalId()).orElseThrow().status());
+        assertThrows(
+            IllegalStateException.class,
+            () -> gate.approveTicket(expiring.approvalId(), "ops", Duration.ofMinutes(5))
+        );
+
+        int purged = gate.purgeInactiveBefore(clock.instant().plus(Duration.ofMinutes(1)));
+        assertTrue(purged >= 3);
+        assertTrue(gate.findTicket(pendingTicket.approvalId()).isEmpty());
+        assertTrue(gate.findTicket(toReject.approvalId()).isEmpty());
+        assertTrue(gate.findTicket(expiring.approvalId()).isEmpty());
+    }
 }

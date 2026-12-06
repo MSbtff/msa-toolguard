@@ -123,4 +123,40 @@ class StoreSafetyUnitTest {
         );
         assertEquals(ViolationCode.IDEMPOTENCY_CONFLICT, conflict.violation().code());
     }
+
+    @Test
+    void approvalPropertiesAndApprovalGateKeyHashingAndIdentifiersAreValidated() {
+        ToolGuardProperties props = new ToolGuardProperties();
+        assertEquals(ToolGuardProperties.ApprovalType.DENY_ALL, props.getApproval().getType());
+        assertEquals(10_000, props.getApproval().getInMemory().getMaxGrants());
+        assertEquals("toolguard_approvals", props.getApproval().getJdbc().getTableName());
+        assertTrue(props.getApproval().getJdbc().isInitializeSchema());
+        assertEquals(Duration.ofSeconds(10), props.getApproval().getJdbc().getLockTimeout());
+        assertEquals("toolguard:approval:", props.getApproval().getRedis().getKeyPrefix());
+
+        props.getApproval().setType(ToolGuardProperties.ApprovalType.JDBC);
+        props.getApproval().setAutoPendingTicketTtl(Duration.ofMinutes(15));
+        props.getApproval().getInMemory().setMaxGrants(500);
+        props.getApproval().getJdbc().setTableName("custom_approvals");
+        props.getApproval().getJdbc().setInitializeSchema(false);
+        props.getApproval().getJdbc().setLockTimeout(Duration.ofSeconds(4));
+        props.getApproval().getRedis().setKeyPrefix("tg:apr:");
+
+        assertEquals(ToolGuardProperties.ApprovalType.JDBC, props.getApproval().getType());
+        assertEquals(Duration.ofMinutes(15), props.getApproval().getAutoPendingTicketTtl());
+        assertEquals(500, props.getApproval().getInMemory().getMaxGrants());
+        assertEquals("custom_approvals", props.getApproval().getJdbc().getTableName());
+        assertFalse(props.getApproval().getJdbc().isInitializeSchema());
+        assertEquals(Duration.ofSeconds(4), props.getApproval().getJdbc().getLockTimeout());
+        assertEquals("tg:apr:", props.getApproval().getRedis().getKeyPrefix());
+
+        String h1 = RedisApprovalGate.compositeTargetHash("a::b", "c", "d1");
+        String h2 = RedisApprovalGate.compositeTargetHash("a", "b::c", "d1");
+        assertNotEquals(h1, h2);
+        assertEquals(64, h1.length());
+
+        String longIdx = JdbcApprovalGate.indexName("a".repeat(60), "_status_updated");
+        assertEquals(63, longIdx.length());
+        assertTrue(longIdx.endsWith("_status_updated"));
+    }
 }

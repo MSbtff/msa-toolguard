@@ -312,6 +312,60 @@ class ApprovalAndTimeoutTest(unittest.TestCase):
         gate.grant("s", "t", {"k": 6}, "ops", 300.0)
         self.assertEqual(2, gate.size())
 
+    def test_in_memory_approval_gate_hitl_ticket_workflow_and_secret_redaction(self) -> None:
+        from msa_toolguard import ApprovalRequest, ApprovalTicketStatus, canonical_sha256
+
+        now = [datetime(2026, 12, 6, 0, 0, 0, tzinfo=timezone.utc)]
+        gate = InMemoryApprovalGate(clock=lambda: now[0], auto_pending_ticket_ttl_seconds=600.0)
+        policy = ToolPolicy(name="refund_payment", access_level=AccessLevel.MUTATING, max_calls=5, require_approval=True)
+        session = ToolSession(
+            scope_key="acct-py-t",
+            max_access_level=AccessLevel.MUTATING,
+            approval_gate=gate,
+            clock=lambda: now[0],
+        )
+        session.register_tool(policy, lambda args: ToolExecutionOutcome.completed({"amount": args["amount"]}))
+
+        args = {"amount": 500, "authorization": "Bearer py-secret"}
+        with self.assertRaises(GuardrailError) as b1:
+            session.execute("refund_payment", args, request_id="req-t1")
+        self.assertEqual(ViolationCode.APPROVAL_REQUIRED, b1.exception.violation.code)
+
+        pending = gate.list_pending("acct-py-t")
+        self.assertEqual(1, len(pending))
+        ticket = pending[0]
+        self.assertEqual(ApprovalTicketStatus.PENDING, ticket.status)
+        self.assertEqual("[REDACTED]", ticket.arguments["authorization"])
+        self.assertIn(ticket.approval_id, b1.exception.violation.repair_hint)
+
+        with self.assertRaises(GuardrailError) as b2:
+            session.execute("refund_payment", args, request_id="req-t1")
+        self.assertIn(ticket.approval_id, b2.exception.violation.repair_hint)
+        self.assertEqual(1, len(gate.list_pending()))
+
+        approved = gate.approve_ticket(ticket.approval_id, "ops-py", 300.0)
+        self.assertEqual(ApprovalTicketStatus.APPROVED, approved.status)
+        self.assertEqual(0, len(gate.list_pending("acct-py-t")))
+
+        done = session.execute("refund_payment", args, request_id="req-t1")
+        self.assertEqual(ToolExecutionStatus.COMPLETED, done.status)
+        found = gate.find_ticket(ticket.approval_id)
+        self.assertIsNotNone(found)
+        assert found is not None
+        self.assertEqual(ApprovalTicketStatus.CONSUMED, found.status)
+
+        to_reject = gate.request_approval(
+            ApprovalRequest("s", "acct-py-t", "refund_payment", "req-t2", canonical_sha256({"amount": 900}), {"amount": 900}),
+            600.0,
+        )
+        rejected = gate.reject_ticket(to_reject.approval_id, "sec-py", "denied")
+        self.assertEqual(ApprovalTicketStatus.REJECTED, rejected.status)
+        self.assertFalse(gate.revoke(to_reject.approval_id))
+
+        now[0] += timedelta(hours=1)
+        purged = gate.purge_inactive_before(now[0])
+        self.assertEqual(2, purged)
+
 
 if __name__ == "__main__":
     unittest.main()

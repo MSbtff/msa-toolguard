@@ -446,7 +446,7 @@ class SQLiteToolExecutionStore:
                 outcome.evidence_id,
                 outcome.rejection_code,
                 outcome.message,
-                json.dumps(outcome.facts, ensure_ascii=False, separators=(",", ":")),
+                json.dumps(outcome.facts, ensure_ascii=False, separators=(",", ":"), allow_nan=False),
                 self._clock_ms(),
                 scope_key,
                 tool_name,

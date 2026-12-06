@@ -326,6 +326,46 @@ class CoreContractsTest(unittest.TestCase):
         ok = clean_session.execute("get_account", {"accountId": 1})
         self.assertEqual(ToolExecutionStatus.COMPLETED, ok.status)
 
+    def test_canonical_json_rejects_non_finite_and_deny_rules_inspect_nested_keys_and_patterns(self) -> None:
+        from msa_toolguard import forbid_value_pattern_rule
+
+        with self.assertRaises(ValueError):
+            canonical_json({"x": float("nan")})
+        with self.assertRaises(ValueError):
+            canonical_json({"x": float("inf")})
+
+        session = ToolSession()
+        session.register_tool(
+            ToolPolicy(
+                name="search_docs",
+                max_calls=5,
+                deny_rules=(
+                    forbid_keys_rule(["authorization", "api_key"]),
+                    forbid_value_pattern_rule("query", r"DROP\s+TABLE", "SQL injection blocked"),
+                ),
+            ),
+            lambda args: ToolExecutionOutcome.completed({"query": args.get("query")}),
+        )
+
+        with self.assertRaises(GuardrailError) as nested_dict:
+            session.execute("search_docs", {"headers": {"Authorization": "Bearer secret"}})
+        self.assertEqual(ViolationCode.POLICY_DENIED, nested_dict.exception.violation.code)
+        self.assertIn("headers.Authorization", nested_dict.exception.violation.message)
+
+        with self.assertRaises(GuardrailError) as nested_list:
+            session.execute("search_docs", {"items": [{" API_KEY ": "sk-1"}]})
+        self.assertEqual(ViolationCode.POLICY_DENIED, nested_list.exception.violation.code)
+
+        with self.assertRaises(GuardrailError) as pattern_ctx:
+            session.execute("search_docs", {"query": "SELECT 1; DROP TABLE users"})
+        self.assertEqual(ViolationCode.POLICY_DENIED, pattern_ctx.exception.violation.code)
+        self.assertIn("SQL injection blocked", pattern_ctx.exception.violation.message)
+
+        with self.assertRaises(ValueError):
+            ToolPolicy.from_contract_dict({"name": "ok_tool", "accessLevel": "READ_ONLY", "maxCalls": 1, "requires": [""]})
+        with self.assertRaises(ValueError):
+            ToolPolicy.from_contract_dict({"name": "ok_tool", "accessLevel": "READ_ONLY", "maxCalls": 1, "requireApproval": "yes"})
+
 
 if __name__ == "__main__":
     unittest.main()

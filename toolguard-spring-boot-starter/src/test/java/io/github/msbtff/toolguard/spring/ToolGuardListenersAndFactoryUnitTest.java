@@ -146,4 +146,34 @@ class ToolGuardListenersAndFactoryUnitTest {
                 .count()
         );
     }
+
+    @Test
+    void micrometerListenerUsesLocaleRootForOutcomeTagUnderTurkishLocale() {
+        java.util.Locale previous = java.util.Locale.getDefault();
+        try {
+            java.util.Locale.setDefault(java.util.Locale.forLanguageTag("tr-TR"));
+            SimpleMeterRegistry meters = new SimpleMeterRegistry();
+            MicrometerToolExecutionListener listener = new MicrometerToolExecutionListener(meters);
+            listener.onEvent(new ToolExecutionEvent(
+                "s-tr",
+                "retry_disposal",
+                true,
+                null,
+                ToolExecutionStatus.PENDING,
+                false,
+                Duration.ofMillis(5)
+            ));
+            assertEquals(
+                1.0,
+                meters.get("toolguard.tool.calls")
+                    .tag("tool", "retry_disposal")
+                    .tag("outcome", "pending")
+                    .tag("replayed", "false")
+                    .counter()
+                    .count()
+            );
+        } finally {
+            java.util.Locale.setDefault(previous);
+        }
+    }
 }

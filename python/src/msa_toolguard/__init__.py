@@ -21,6 +21,8 @@ from .approval import (
     ApprovalGate,
     ApprovalPredicate,
     ApprovalRequest,
+    ApprovalTicket,
+    ApprovalTicketStatus,
     InMemoryApprovalGate,
 )
 from .audit import DEFAULT_REDACTED_KEYS, AuditEntry, AuditLogFormatter, AuditTrailListener
@@ -48,8 +50,15 @@ from .opencode import (
     parse_opencode_jsonl,
     sanitize_agent_env,
 )
-from .policy import ToolPolicy, allowed_keys_rule, forbid_keys_rule, integer_range_rule
+from .policy import (
+    ToolPolicy,
+    allowed_keys_rule,
+    forbid_keys_rule,
+    forbid_value_pattern_rule,
+    integer_range_rule,
+)
 from .session import ToolSession
+from .sqlite_approval import SQLiteApprovalGate
 from .sqlite_store import SQLiteToolExecutionStore
 from .store import InMemoryToolExecutionStore, ToolExecutionStore
 from .verifier import (
@@ -76,6 +85,8 @@ __all__ = [
     "ApprovalGate",
     "ApprovalPredicate",
     "ApprovalRequest",
+    "ApprovalTicket",
+    "ApprovalTicketStatus",
     "AuditEntry",
     "AuditLogFormatter",
     "AuditTrailListener",
@@ -91,6 +102,7 @@ __all__ = [
     "LoopbackMcpServer",
     "OpenCodeRunnerError",
     "OutputVerifier",
+    "SQLiteApprovalGate",
     "SQLiteToolExecutionStore",
     "ToolExecutionEvent",
     "ToolExecutionOutcome",
@@ -112,6 +124,7 @@ __all__ = [
     "canonical_json",
     "canonical_sha256",
     "forbid_keys_rule",
+    "forbid_value_pattern_rule",
     "integer_range_rule",
     "load_a2a_token",
     "loopback_interface",

@@ -126,4 +126,41 @@ class ReplayHarnessTest {
         assertThrows(IllegalArgumentException.class, () -> ToolTranscriptRecorder.fromJson("{\"version\":99,\"entries\":[]}"));
         assertThrows(IllegalArgumentException.class, () -> ToolTranscriptRecorder.fromJson("{\"version\":1,\"entries\":\"bad\"}"));
     }
+
+    @Test
+    void redactsPaddedSecretKeysAndSupportsConcurrentReplayHandlers() throws Exception {
+        ToolTranscriptRecorder recorder = new ToolTranscriptRecorder();
+        var recordHandler = recorder.record(
+            "fetch_item",
+            args -> ToolExecutionOutcome.completed(Map.of(" authorization ", "Bearer padded-secret", "id", args.get("id")))
+        );
+        for (int i = 0; i < 8; i++) {
+            recordHandler.invoke(Map.of("id", 1));
+        }
+        String json = recorder.toJson();
+        assertFalse(json.contains("padded-secret"));
+        assertTrue(json.contains("[REDACTED]"));
+
+        ToolTranscriptRecorder loaded = ToolTranscriptRecorder.fromJson(json);
+        var replay = loaded.replayHandler("fetch_item");
+        java.util.concurrent.CyclicBarrier barrier = new java.util.concurrent.CyclicBarrier(8);
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(8);
+        try {
+            java.util.List<java.util.concurrent.Future<ToolExecutionOutcome>> futures = new java.util.ArrayList<>();
+            for (int i = 0; i < 8; i++) {
+                futures.add(pool.submit(() -> {
+                    barrier.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                    return replay.invoke(Map.of("id", 1));
+                }));
+            }
+            for (var f : futures) {
+                ToolExecutionOutcome outcome = f.get(5, java.util.concurrent.TimeUnit.SECONDS);
+                assertEquals(ToolExecutionStatus.COMPLETED, outcome.status());
+                assertEquals("[REDACTED]", outcome.facts().get(" authorization "));
+            }
+            assertThrows(AssertionError.class, () -> replay.invoke(Map.of("id", 1)));
+        } finally {
+            pool.shutdownNow();
+        }
+    }
 }

@@ -5,6 +5,7 @@ import io.github.msbtff.toolguard.core.ToolExecutionListener;
 import io.micrometer.core.instrument.Counter;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
+import java.util.Locale;
 import java.util.Objects;
 
 public final class MicrometerToolExecutionListener implements ToolExecutionListener {
@@ -18,7 +19,7 @@ public final class MicrometerToolExecutionListener implements ToolExecutionListe
     public void onEvent(ToolExecutionEvent event) {
         String tool = event.toolName().isBlank() ? "unknown" : event.toolName();
         String outcome = event.allowed()
-            ? (event.status() == null ? "unknown" : event.status().name().toLowerCase())
+            ? (event.status() == null ? "unknown" : event.status().name().toLowerCase(Locale.ROOT))
             : "blocked";
 
         Counter.builder("toolguard.tool.calls")

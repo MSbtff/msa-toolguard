@@ -14,6 +14,7 @@ public class ToolGuardProperties {
     private AccessLevel defaultAccessLevel = AccessLevel.READ_ONLY;
     private Duration defaultSessionTimeout;
     private StoreProperties store = new StoreProperties();
+    private ApprovalProperties approval = new ApprovalProperties();
     private AuditProperties audit = new AuditProperties();
 
     public boolean isEnabled() {
@@ -54,6 +55,14 @@ public class ToolGuardProperties {
 
     public void setStore(StoreProperties store) {
         this.store = store;
+    }
+
+    public ApprovalProperties getApproval() {
+        return approval;
+    }
+
+    public void setApproval(ApprovalProperties approval) {
+        this.approval = approval;
     }
 
     public AuditProperties getAudit() {
@@ -217,6 +226,115 @@ public class ToolGuardProperties {
 
         public void setRedactKeys(List<String> redactKeys) {
             this.redactKeys = redactKeys;
+        }
+    }
+
+    public enum ApprovalType {
+        DENY_ALL,
+        IN_MEMORY,
+        JDBC,
+        REDIS
+    }
+
+    public static class ApprovalProperties {
+        private ApprovalType type = ApprovalType.DENY_ALL;
+        private Duration autoPendingTicketTtl;
+        private ApprovalInMemoryProperties inMemory = new ApprovalInMemoryProperties();
+        private ApprovalJdbcProperties jdbc = new ApprovalJdbcProperties();
+        private ApprovalRedisProperties redis = new ApprovalRedisProperties();
+
+        public ApprovalType getType() {
+            return type;
+        }
+
+        public void setType(ApprovalType type) {
+            this.type = type;
+        }
+
+        public Duration getAutoPendingTicketTtl() {
+            return autoPendingTicketTtl;
+        }
+
+        public void setAutoPendingTicketTtl(Duration autoPendingTicketTtl) {
+            this.autoPendingTicketTtl = autoPendingTicketTtl;
+        }
+
+        public ApprovalInMemoryProperties getInMemory() {
+            return inMemory;
+        }
+
+        public void setInMemory(ApprovalInMemoryProperties inMemory) {
+            this.inMemory = inMemory;
+        }
+
+        public ApprovalJdbcProperties getJdbc() {
+            return jdbc;
+        }
+
+        public void setJdbc(ApprovalJdbcProperties jdbc) {
+            this.jdbc = jdbc;
+        }
+
+        public ApprovalRedisProperties getRedis() {
+            return redis;
+        }
+
+        public void setRedis(ApprovalRedisProperties redis) {
+            this.redis = redis;
+        }
+    }
+
+    public static class ApprovalInMemoryProperties {
+        private int maxGrants = 10_000;
+
+        public int getMaxGrants() {
+            return maxGrants;
+        }
+
+        public void setMaxGrants(int maxGrants) {
+            this.maxGrants = maxGrants;
+        }
+    }
+
+    public static class ApprovalJdbcProperties {
+        private String tableName = "toolguard_approvals";
+        private boolean initializeSchema = true;
+        private Duration lockTimeout = Duration.ofSeconds(10);
+
+        public String getTableName() {
+            return tableName;
+        }
+
+        public void setTableName(String tableName) {
+            this.tableName = tableName;
+        }
+
+        public boolean isInitializeSchema() {
+            return initializeSchema;
+        }
+
+        public void setInitializeSchema(boolean initializeSchema) {
+            this.initializeSchema = initializeSchema;
+        }
+
+        public Duration getLockTimeout() {
+            return lockTimeout;
+        }
+
+        public void setLockTimeout(Duration lockTimeout) {
+            this.lockTimeout = lockTimeout;
+        }
+    }
+
+    public static class ApprovalRedisProperties {
+        private String keyPrefix = "toolguard:approval:";
+
+        public String getKeyPrefix() {
+            return keyPrefix;
+        }
+
+        public void setKeyPrefix(String keyPrefix) {
+            this.keyPrefix = keyPrefix;
         }
     }
 }

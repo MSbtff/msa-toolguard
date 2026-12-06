@@ -131,4 +131,52 @@ class ToolGuardAutoConfigurationTest {
                 assertEquals(ToolExecutionStatus.COMPLETED, ok.status());
             });
     }
+
+    @Test
+    void autoConfiguresInMemoryJdbcAndRedisApprovalGatesFromProperties() {
+        new ApplicationContextRunner()
+            .withConfiguration(AutoConfigurations.of(ToolGuardAutoConfiguration.class))
+            .withPropertyValues(
+                "toolguard.approval.type=in-memory",
+                "toolguard.approval.auto-pending-ticket-ttl=5m",
+                "toolguard.approval.in-memory.max-grants=250"
+            )
+            .run(context -> {
+                ApprovalGate gate = context.getBean(ApprovalGate.class);
+                assertEquals(InMemoryApprovalGate.class, gate.getClass());
+            });
+
+        com.zaxxer.hikari.HikariConfig hikari = new com.zaxxer.hikari.HikariConfig();
+        hikari.setJdbcUrl("jdbc:h2:mem:tg_auto_apr_" + java.util.UUID.randomUUID().toString().replace("-", "") + ";DB_CLOSE_DELAY=-1");
+        hikari.setUsername("sa");
+        hikari.setPassword("");
+        try (com.zaxxer.hikari.HikariDataSource ds = new com.zaxxer.hikari.HikariDataSource(hikari)) {
+            new ApplicationContextRunner()
+                .withConfiguration(AutoConfigurations.of(ToolGuardAutoConfiguration.class))
+                .withBean(javax.sql.DataSource.class, () -> ds)
+                .withPropertyValues(
+                    "toolguard.approval.type=jdbc",
+                    "toolguard.approval.auto-pending-ticket-ttl=10m",
+                    "toolguard.approval.jdbc.table-name=tg_auto_approvals"
+                )
+                .run(context -> {
+                    ApprovalGate gate = context.getBean(ApprovalGate.class);
+                    assertEquals(io.github.msbtff.toolguard.spring.store.JdbcApprovalGate.class, gate.getClass());
+                });
+        }
+
+        org.springframework.data.redis.core.StringRedisTemplate mockRedis =
+            org.mockito.Mockito.mock(org.springframework.data.redis.core.StringRedisTemplate.class);
+        new ApplicationContextRunner()
+            .withConfiguration(AutoConfigurations.of(ToolGuardAutoConfiguration.class))
+            .withBean(org.springframework.data.redis.core.StringRedisTemplate.class, () -> mockRedis)
+            .withPropertyValues(
+                "toolguard.approval.type=redis",
+                "toolguard.approval.redis.key-prefix=tg:auto:apr:"
+            )
+            .run(context -> {
+                ApprovalGate gate = context.getBean(ApprovalGate.class);
+                assertEquals(io.github.msbtff.toolguard.spring.store.RedisApprovalGate.class, gate.getClass());
+            });
+    }
 }

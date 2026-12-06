@@ -344,4 +344,66 @@ class JdbcToolExecutionStoreIntegrationTest {
                 assertTrue(second.replayed());
             });
     }
+
+    @Test
+    void jdbcApprovalGatePersistsTicketsAndConsumesAtomicallyOnPostgres() throws Exception {
+        JdbcApprovalGate gate = new JdbcApprovalGate(
+            dataSource,
+            "toolguard_pg_approvals",
+            Clock.systemUTC(),
+            true,
+            Duration.ofSeconds(5),
+            Duration.ofMinutes(10)
+        );
+        ToolPolicy policy = ToolPolicy.builder("refund_pg")
+            .accessLevel(AccessLevel.MUTATING)
+            .maxCalls(5)
+            .requireApproval(true)
+            .build();
+        ToolSession session = ToolSession.builder()
+            .scopeKey("acct-pg-apr")
+            .maxAccessLevel(AccessLevel.MUTATING)
+            .approvalGate(gate)
+            .registerTool(policy, args -> ToolExecutionOutcome.completed(Map.of("ok", true)))
+            .build();
+
+        GuardrailException blocked = assertThrows(
+            GuardrailException.class,
+            () -> session.execute("refund_pg", Map.of("amount", 500L, "token", "pg-secret"), "req-pg-apr-1")
+        );
+        assertEquals(ViolationCode.APPROVAL_REQUIRED, blocked.violation().code());
+
+        var pending = gate.listPending("acct-pg-apr");
+        assertEquals(1, pending.size());
+        assertEquals("[REDACTED]", pending.get(0).arguments().get("token"));
+        gate.approveTicket(pending.get(0).approvalId(), "ops-pg", Duration.ofMinutes(5));
+
+        ToolExecutionOutcome done = session.execute("refund_pg", Map.of("amount", 500L, "token", "pg-secret"), "req-pg-apr-1");
+        assertEquals(ToolExecutionStatus.COMPLETED, done.status());
+
+        int concurrency = 16;
+        Map<String, Object> raceArgs = Map.of("amount", 777L);
+        String digest = io.github.msbtff.toolguard.core.CanonicalDigest.sha256(raceArgs);
+        gate.grantByDigest("acct-pg-race", "refund_pg", digest, "ops-pg", Duration.ofMinutes(5));
+        CyclicBarrier barrier = new CyclicBarrier(concurrency);
+        try (ExecutorService pool = Executors.newFixedThreadPool(concurrency)) {
+            List<Future<Boolean>> futures = new ArrayList<>();
+            for (int i = 0; i < concurrency; i++) {
+                final String reqId = "req-pg-race-" + i;
+                futures.add(pool.submit(() -> {
+                    barrier.await(10, TimeUnit.SECONDS);
+                    return gate.check(new io.github.msbtff.toolguard.core.ApprovalRequest(
+                        "s-" + reqId, "acct-pg-race", "refund_pg", reqId, digest, raceArgs
+                    )).approved();
+                }));
+            }
+            long winners = 0;
+            for (Future<Boolean> f : futures) {
+                if (f.get(15, TimeUnit.SECONDS)) {
+                    winners++;
+                }
+            }
+            assertEquals(1L, winners);
+        }
+    }
 }
