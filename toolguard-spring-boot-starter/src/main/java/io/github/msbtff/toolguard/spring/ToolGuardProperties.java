@@ -15,6 +15,7 @@ public class ToolGuardProperties {
     private Duration defaultSessionTimeout;
     private StoreProperties store = new StoreProperties();
     private ApprovalProperties approval = new ApprovalProperties();
+    private RetentionProperties retention = new RetentionProperties();
     private AuditProperties audit = new AuditProperties();
 
     public boolean isEnabled() {
@@ -63,6 +64,14 @@ public class ToolGuardProperties {
 
     public void setApproval(ApprovalProperties approval) {
         this.approval = approval;
+    }
+
+    public RetentionProperties getRetention() {
+        return retention;
+    }
+
+    public void setRetention(RetentionProperties retention) {
+        this.retention = retention;
     }
 
     public AuditProperties getAudit() {
@@ -335,6 +344,45 @@ public class ToolGuardProperties {
 
         public void setKeyPrefix(String keyPrefix) {
             this.keyPrefix = keyPrefix;
+        }
+    }
+
+    public static class RetentionProperties {
+        private boolean enabled = false;
+        private Duration executionRetention = Duration.ofDays(7);
+        private Duration approvalRetention = Duration.ofDays(7);
+        private Duration purgeInterval;
+
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
+        }
+
+        public Duration getExecutionRetention() {
+            return executionRetention;
+        }
+
+        public void setExecutionRetention(Duration executionRetention) {
+            this.executionRetention = executionRetention;
+        }
+
+        public Duration getApprovalRetention() {
+            return approvalRetention;
+        }
+
+        public void setApprovalRetention(Duration approvalRetention) {
+            this.approvalRetention = approvalRetention;
+        }
+
+        public Duration getPurgeInterval() {
+            return purgeInterval;
+        }
+
+        public void setPurgeInterval(Duration purgeInterval) {
+            this.purgeInterval = purgeInterval;
         }
     }
 }
