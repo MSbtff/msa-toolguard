@@ -179,4 +179,28 @@ class ToolGuardAutoConfigurationTest {
                 assertEquals(io.github.msbtff.toolguard.spring.store.RedisApprovalGate.class, gate.getClass());
             });
     }
+
+    @Test
+    void autoConfiguresRetentionCleanerManuallyByDefaultAndStartsSchedulerWhenEnabled() {
+        new ApplicationContextRunner()
+            .withConfiguration(AutoConfigurations.of(ToolGuardAutoConfiguration.class))
+            .run(context -> {
+                ToolGuardRetentionCleaner cleaner = context.getBean(ToolGuardRetentionCleaner.class);
+                assertNotNull(cleaner);
+                org.junit.jupiter.api.Assertions.assertFalse(cleaner.isRunning());
+            });
+
+        new ApplicationContextRunner()
+            .withConfiguration(AutoConfigurations.of(ToolGuardAutoConfiguration.class))
+            .withPropertyValues(
+                "toolguard.retention.enabled=true",
+                "toolguard.retention.execution-retention=24h",
+                "toolguard.retention.approval-retention=12h",
+                "toolguard.retention.purge-interval=50ms"
+            )
+            .run(context -> {
+                ToolGuardRetentionCleaner cleaner = context.getBean(ToolGuardRetentionCleaner.class);
+                org.junit.jupiter.api.Assertions.assertTrue(cleaner.isRunning());
+            });
+    }
 }

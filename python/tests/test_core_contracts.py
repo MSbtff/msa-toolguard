@@ -366,6 +366,55 @@ class CoreContractsTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             ToolPolicy.from_contract_dict({"name": "ok_tool", "accessLevel": "READ_ONLY", "maxCalls": 1, "requireApproval": "yes"})
 
+    def test_output_verifier_blocks_secret_leaks_and_triggers_auto_repair(self) -> None:
+        session = ToolSession()
+        session.register_tool(
+            ToolPolicy(name="get_disposal", max_calls=2),
+            lambda args: ToolExecutionOutcome.completed({"status": "PENDING"}),
+        )
+        session.execute("get_disposal", {})
+
+        verifier = OutputVerifier(
+            required_tools=["get_disposal"],
+            forbid_default_secrets=True,
+            forbid_output_patterns=[(r"\bSSN-\d{3}-\d{2}-\d{4}\b", "PII pattern blocked")],
+        )
+
+        secret_value = "Bearer super-secret-jwt-token-98765"
+        leaked = AgentOutput(
+            conclusion=f"Checked with {secret_value} and SSN-123-45-6789",
+            cited_evidence_ids=("E1",),
+            attributes={"nested": [{"authorization": "hidden", "pem": "-----BEGIN PRIVATE KEY-----"}]},
+        )
+        res = verifier.verify(leaked, session.evidence_ledger)
+        self.assertFalse(res.verified)
+        codes = {f.code for f in res.failures}
+        self.assertIn("FORBIDDEN_OUTPUT_KEY", codes)
+        self.assertIn("SECRET_LEAK_DETECTED", codes)
+        self.assertIn("FORBIDDEN_OUTPUT_PATTERN", codes)
+        for f in res.failures:
+            self.assertNotIn("super-secret-jwt-token-98765", f.message)
+            self.assertNotIn("SSN-123-45-6789", f.message)
+
+        runner = VerifiedAgentRunner(verifier, max_attempts=2)
+
+        def repair_attempt(sess: ToolSession, prior: tuple, num: int) -> AgentOutput:
+            if num == 1:
+                return AgentOutput(
+                    conclusion="Leaked key sk-live-abcdef1234567890",
+                    cited_evidence_ids=("E1",),
+                )
+            self.assertTrue(any(f.code == "SECRET_LEAK_DETECTED" for f in prior))
+            return AgentOutput(
+                conclusion="Disposal is pending verification.",
+                cited_evidence_ids=("E1",),
+                attributes={"status": "PENDING"},
+            )
+
+        repaired = runner.run_or_raise(session, repair_attempt)
+        self.assertTrue(repaired.verified)
+        self.assertEqual(2, repaired.attempts)
+
 
 if __name__ == "__main__":
     unittest.main()

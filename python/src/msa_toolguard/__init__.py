@@ -61,7 +61,9 @@ from .session import ToolSession
 from .sqlite_approval import SQLiteApprovalGate
 from .sqlite_store import SQLiteToolExecutionStore
 from .store import InMemoryToolExecutionStore, ToolExecutionStore
+from .vcr import CASSETTE_VERSION, ToolTranscriptRecorder, TranscriptEntry
 from .verifier import (
+    DEFAULT_SECRET_PATTERNS,
     OutputVerifier,
     VerificationExhaustedError,
     VerifiedAgentRunner,
@@ -72,8 +74,10 @@ __all__ = [
     "A2A_CONTENT_TYPE",
     "A2A_VERSION",
     "AGENT_CARD_PATH",
+    "CASSETTE_VERSION",
     "DEFAULT_MCP_TOKEN_ENV",
     "DEFAULT_REDACTED_KEYS",
+    "DEFAULT_SECRET_PATTERNS",
     "MCP_PROTOCOL_VERSION",
     "UUID_RE",
     "A2AError",
@@ -110,6 +114,8 @@ __all__ = [
     "ToolExecutionStore",
     "ToolPolicy",
     "ToolSession",
+    "ToolTranscriptRecorder",
+    "TranscriptEntry",
     "UncertainExecutionError",
     "VerificationExhaustedError",
     "VerificationFailure",

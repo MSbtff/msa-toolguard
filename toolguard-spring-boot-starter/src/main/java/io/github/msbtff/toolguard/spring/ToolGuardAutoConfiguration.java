@@ -62,6 +62,26 @@ public class ToolGuardAutoConfiguration {
         );
     }
 
+    @Bean(destroyMethod = "close")
+    @ConditionalOnMissingBean
+    public ToolGuardRetentionCleaner toolGuardRetentionCleaner(
+        ToolGuardProperties properties,
+        ToolExecutionStore executionStore,
+        ObjectProvider<ApprovalGate> approvalGate
+    ) {
+        ToolGuardProperties.RetentionProperties retention = properties.getRetention();
+        ToolGuardRetentionCleaner cleaner = new ToolGuardRetentionCleaner(
+            executionStore,
+            approvalGate.getIfAvailable(),
+            retention.getExecutionRetention(),
+            retention.getApprovalRetention()
+        );
+        if (retention.isEnabled() && retention.getPurgeInterval() != null) {
+            cleaner.start(retention.getPurgeInterval());
+        }
+        return cleaner;
+    }
+
     @Configuration(proxyBeanMethods = false)
     @ConditionalOnProperty(prefix = "toolguard.store", name = "type", havingValue = "in-memory", matchIfMissing = true)
     static class InMemoryStoreConfiguration {

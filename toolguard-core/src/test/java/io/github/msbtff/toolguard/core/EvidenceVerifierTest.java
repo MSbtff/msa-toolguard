@@ -61,4 +61,53 @@ class EvidenceVerifierTest {
             f -> f.code().equals("CONCLUSION_MATCHES_LEDGER") && f.repairHint().contains("matched")
         ));
     }
+
+    @Test
+    void blocksLeakedSecretsAndForbiddenOutputKeysAndPatternsAndSupportsAutoRepair() {
+        ToolSession session = ToolSession.builder()
+            .registerTool(
+                ToolPolicy.builder("get_disposal").build(),
+                args -> ToolExecutionOutcome.completed(Map.of("status", "PENDING"))
+            )
+            .build();
+        session.execute("get_disposal", Map.of());
+
+        OutputVerifier verifier = OutputVerifier.builder()
+            .requireToolExecuted("get_disposal")
+            .forbidDefaultSecrets()
+            .forbidOutputPattern(
+                java.util.regex.Pattern.compile("\\bSSN-\\d{3}-\\d{2}-\\d{4}\\b"),
+                "PII pattern blocked"
+            )
+            .build();
+
+        AgentOutput leaked = new AgentOutput(
+            "Verified with Bearer super-secret-jwt-token-98765 and SSN-123-45-6789",
+            List.of("E1"),
+            Map.of(
+                "nested", List.of(Map.of("Authorization", "hidden", "pem", "-----BEGIN PRIVATE KEY-----")),
+                "arr", new Object[] { Map.of("key", "sk-live-abcdef1234567890") }
+            )
+        );
+        VerificationResult failed = verifier.verify(leaked, session.evidenceLedger());
+        assertFalse(failed.verified());
+        assertTrue(failed.failures().stream().anyMatch(f -> f.code().equals("FORBIDDEN_OUTPUT_KEY")));
+        assertTrue(failed.failures().stream().anyMatch(f -> f.code().equals("SECRET_LEAK_DETECTED")));
+        assertTrue(failed.failures().stream().anyMatch(f -> f.code().equals("FORBIDDEN_OUTPUT_PATTERN")));
+        for (VerificationFailure failure : failed.failures()) {
+            assertFalse(failure.message().contains("super-secret-jwt-token-98765"));
+            assertFalse(failure.message().contains("SSN-123-45-6789"));
+        }
+
+        VerifiedAgentRunner runner = VerifiedAgentRunner.builder(verifier).maxAttempts(2).build();
+        VerifiedRunResult repaired = runner.runOrThrow(session, (s, prior, attempt) -> {
+            if (attempt == 1) {
+                return new AgentOutput("Leaked password=superSecretValue", List.of("E1"), Map.of());
+            }
+            assertTrue(prior.stream().anyMatch(f -> f.code().equals("SECRET_LEAK_DETECTED")));
+            return new AgentOutput("Disposal is pending verification.", List.of("E1"), Map.of("status", "PENDING"));
+        });
+        assertTrue(repaired.verified());
+        assertEquals(2, repaired.attempts());
+    }
 }
