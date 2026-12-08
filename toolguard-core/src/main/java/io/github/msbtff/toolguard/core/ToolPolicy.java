@@ -22,7 +22,9 @@ public record ToolPolicy(
     List<DenyRule> denyRules,
     boolean requireApproval,
     ApprovalPredicate approvalPredicate,
-    Duration executionTimeout
+    Duration executionTimeout,
+    RateLimitPolicy rateLimit,
+    CircuitBreakerPolicy circuitBreaker
 ) {
     private static final Pattern TOOL_NAME_PATTERN = Pattern.compile("^[a-z][a-z0-9_.-]*$");
     private static final Pattern EVIDENCE_PREFIX_PATTERN = Pattern.compile("^[A-Z]{1,4}$");
@@ -52,7 +54,7 @@ public record ToolPolicy(
     }
 
     /**
-     * Backwards-compatible 8-argument constructor defaulting approval to false and executionTimeout to null.
+     * Backwards-compatible 8-argument constructor defaulting approval, timeout, rate limit, and circuit breaker to off.
      */
     public ToolPolicy(
         String name,
@@ -74,6 +76,41 @@ public record ToolPolicy(
             evidencePrefix,
             denyRules,
             false,
+            null,
+            null,
+            null,
+            null
+        );
+    }
+
+    /**
+     * Backwards-compatible 11-argument constructor defaulting rate limit and circuit breaker to null.
+     */
+    public ToolPolicy(
+        String name,
+        AccessLevel accessLevel,
+        int maxCalls,
+        Set<String> requires,
+        Set<String> boundParameters,
+        boolean requireIdempotencyKey,
+        String evidencePrefix,
+        List<DenyRule> denyRules,
+        boolean requireApproval,
+        ApprovalPredicate approvalPredicate,
+        Duration executionTimeout
+    ) {
+        this(
+            name,
+            accessLevel,
+            maxCalls,
+            requires,
+            boundParameters,
+            requireIdempotencyKey,
+            evidencePrefix,
+            denyRules,
+            requireApproval,
+            approvalPredicate,
+            executionTimeout,
             null,
             null
         );
@@ -102,6 +139,10 @@ public record ToolPolicy(
         map.put("evidencePrefix", evidencePrefix);
         map.put("requireApproval", requireApproval);
         map.put("executionTimeoutMs", executionTimeout == null ? null : executionTimeout.toMillis());
+        map.put("rateLimitMaxCalls", rateLimit == null ? null : rateLimit.maxCalls());
+        map.put("rateLimitWindowMs", rateLimit == null ? null : rateLimit.window().toMillis());
+        map.put("circuitBreakerFailureThreshold", circuitBreaker == null ? null : circuitBreaker.failureThreshold());
+        map.put("circuitBreakerOpenDurationMs", circuitBreaker == null ? null : circuitBreaker.openDuration().toMillis());
         return Collections.unmodifiableMap(map);
     }
 
@@ -127,6 +168,8 @@ public record ToolPolicy(
         String prefix = rawPrefix == null ? "E" : String.valueOf(rawPrefix);
         boolean requireApproval = optionalBoolean(payload, "requireApproval", false);
         Duration executionTimeout = optionalPositiveDurationMs(payload, "executionTimeoutMs");
+        RateLimitPolicy rateLimit = optionalRateLimit(payload);
+        CircuitBreakerPolicy circuitBreaker = optionalCircuitBreaker(payload);
         return new ToolPolicy(
             name,
             level,
@@ -138,7 +181,9 @@ public record ToolPolicy(
             List.of(),
             requireApproval,
             null,
-            executionTimeout
+            executionTimeout,
+            rateLimit,
+            circuitBreaker
         );
     }
 
@@ -147,6 +192,34 @@ public record ToolPolicy(
      */
     public static ToolPolicy fromContractJson(String json) {
         return fromContractMap(CanonicalJson.parseObject(json));
+    }
+
+    private static RateLimitPolicy optionalRateLimit(Map<String, Object> payload) {
+        Integer maxCalls = optionalPositiveInt(payload, "rateLimitMaxCalls");
+        Duration window = optionalPositiveDurationMs(payload, "rateLimitWindowMs");
+        if (maxCalls == null && window == null) {
+            return null;
+        }
+        if (maxCalls == null || window == null) {
+            throw new IllegalArgumentException(
+                "rateLimitMaxCalls and rateLimitWindowMs must either both be specified or both be null"
+            );
+        }
+        return new RateLimitPolicy(maxCalls, window);
+    }
+
+    private static CircuitBreakerPolicy optionalCircuitBreaker(Map<String, Object> payload) {
+        Integer threshold = optionalPositiveInt(payload, "circuitBreakerFailureThreshold");
+        Duration openDuration = optionalPositiveDurationMs(payload, "circuitBreakerOpenDurationMs");
+        if (threshold == null && openDuration == null) {
+            return null;
+        }
+        if (threshold == null || openDuration == null) {
+            throw new IllegalArgumentException(
+                "circuitBreakerFailureThreshold and circuitBreakerOpenDurationMs must either both be specified or both be null"
+            );
+        }
+        return new CircuitBreakerPolicy(threshold, openDuration);
     }
 
     private static Set<String> normalizeNonBlankSet(Set<String> input, String fieldName) {
@@ -172,7 +245,18 @@ public record ToolPolicy(
     }
 
     private static int requirePositiveInt(Map<String, Object> payload, String key) {
+        Integer value = optionalPositiveInt(payload, key);
+        if (value == null) {
+            throw new IllegalArgumentException("Field '" + key + "' must be an integer");
+        }
+        return value;
+    }
+
+    private static Integer optionalPositiveInt(Map<String, Object> payload, String key) {
         Object value = payload.get(key);
+        if (value == null) {
+            return null;
+        }
         if (!(value instanceof Number number) || value instanceof Double || value instanceof Float) {
             throw new IllegalArgumentException("Field '" + key + "' must be an integer");
         }
@@ -239,6 +323,8 @@ public record ToolPolicy(
         private boolean requireApproval;
         private ApprovalPredicate approvalPredicate;
         private Duration executionTimeout;
+        private RateLimitPolicy rateLimit;
+        private CircuitBreakerPolicy circuitBreaker;
 
         private Builder(String name) {
             this.name = name;
@@ -301,6 +387,24 @@ public record ToolPolicy(
             return this;
         }
 
+        public Builder rateLimit(int maxCalls, Duration window) {
+            return rateLimit(new RateLimitPolicy(maxCalls, window));
+        }
+
+        public Builder rateLimit(RateLimitPolicy rateLimit) {
+            this.rateLimit = rateLimit;
+            return this;
+        }
+
+        public Builder circuitBreaker(int failureThreshold, Duration openDuration) {
+            return circuitBreaker(new CircuitBreakerPolicy(failureThreshold, openDuration));
+        }
+
+        public Builder circuitBreaker(CircuitBreakerPolicy circuitBreaker) {
+            this.circuitBreaker = circuitBreaker;
+            return this;
+        }
+
         public ToolPolicy build() {
             boolean effectiveRequireIdempotency = requireIdempotencyKey != null
                 ? requireIdempotencyKey
@@ -316,7 +420,9 @@ public record ToolPolicy(
                 denyRules,
                 requireApproval,
                 approvalPredicate,
-                executionTimeout
+                executionTimeout,
+                rateLimit,
+                circuitBreaker
             );
         }
     }

@@ -33,6 +33,8 @@
         "IDEMPOTENCY_CONFLICT",
         "APPROVAL_REQUIRED",
         "SESSION_TIMEOUT",
+        "RATE_LIMITED",
+        "CIRCUIT_OPEN",
         null
       ]
     },

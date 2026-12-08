@@ -8,6 +8,7 @@ from typing import Any, Callable, Iterable
 
 from .approval import ApprovalPredicate
 from .models import AccessLevel
+from .resilience import CircuitBreakerPolicy, RateLimitPolicy
 
 TOOL_NAME_RE = re.compile(r"^[a-z][a-z0-9_.-]*$")
 EVIDENCE_PREFIX_RE = re.compile(r"^[A-Z]{1,4}$")
@@ -120,6 +121,8 @@ class ToolPolicy:
     require_approval: bool = False
     approval_predicate: ApprovalPredicate | None = field(default=None, repr=False, compare=False)
     execution_timeout_ms: int | None = None
+    rate_limit: RateLimitPolicy | None = None
+    circuit_breaker: CircuitBreakerPolicy | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not self.name or not TOOL_NAME_RE.fullmatch(self.name):
@@ -157,6 +160,14 @@ class ToolPolicy:
             "evidencePrefix": self.evidence_prefix,
             "requireApproval": bool(self.require_approval),
             "executionTimeoutMs": self.execution_timeout_ms,
+            "rateLimitMaxCalls": None if self.rate_limit is None else self.rate_limit.max_calls,
+            "rateLimitWindowMs": None if self.rate_limit is None else self.rate_limit.window_ms,
+            "circuitBreakerFailureThreshold": (
+                None if self.circuit_breaker is None else self.circuit_breaker.failure_threshold
+            ),
+            "circuitBreakerOpenDurationMs": (
+                None if self.circuit_breaker is None else self.circuit_breaker.open_duration_ms
+            ),
         }
 
     @classmethod
@@ -175,6 +186,18 @@ class ToolPolicy:
             raise ValueError("Field 'evidencePrefix' must be a string")
         req_approval = _optional_bool(payload, "requireApproval", False)
         assert req_approval is not None
+        rl_max = payload.get("rateLimitMaxCalls")
+        rl_win = payload.get("rateLimitWindowMs")
+        if (rl_max is None) != (rl_win is None):
+            raise ValueError("rateLimitMaxCalls and rateLimitWindowMs must either both be set or both be null")
+        rate_limit = None if rl_max is None else RateLimitPolicy(max_calls=rl_max, window_ms=rl_win)
+        cb_thr = payload.get("circuitBreakerFailureThreshold")
+        cb_open = payload.get("circuitBreakerOpenDurationMs")
+        if (cb_thr is None) != (cb_open is None):
+            raise ValueError(
+                "circuitBreakerFailureThreshold and circuitBreakerOpenDurationMs must either both be set or both be null"
+            )
+        circuit_breaker = None if cb_thr is None else CircuitBreakerPolicy(failure_threshold=cb_thr, open_duration_ms=cb_open)
         return cls(
             name=raw_name,
             access_level=AccessLevel(raw_level),
@@ -185,4 +208,6 @@ class ToolPolicy:
             evidence_prefix=prefix,
             require_approval=req_approval,
             execution_timeout_ms=payload.get("executionTimeoutMs"),
+            rate_limit=rate_limit,
+            circuit_breaker=circuit_breaker,
         )

@@ -9,12 +9,17 @@ import io.github.msbtff.toolguard.core.ApprovalGate;
 import io.github.msbtff.toolguard.core.AuditLogFormatter;
 import io.github.msbtff.toolguard.core.GuardrailException;
 import io.github.msbtff.toolguard.core.InMemoryApprovalGate;
+import io.github.msbtff.toolguard.core.InMemoryToolCircuitBreaker;
 import io.github.msbtff.toolguard.core.InMemoryToolExecutionStore;
+import io.github.msbtff.toolguard.core.InMemoryToolRateLimiter;
+import io.github.msbtff.toolguard.core.ToolCircuitBreaker;
 import io.github.msbtff.toolguard.core.ToolExecutionOutcome;
 import io.github.msbtff.toolguard.core.ToolExecutionStatus;
 import io.github.msbtff.toolguard.core.ToolExecutionStore;
 import io.github.msbtff.toolguard.core.ToolPolicy;
+import io.github.msbtff.toolguard.core.ToolRateLimiter;
 import io.github.msbtff.toolguard.core.ToolSession;
+import io.github.msbtff.toolguard.core.UncertainExecutionException;
 import io.github.msbtff.toolguard.core.ViolationCode;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
@@ -57,6 +62,8 @@ class ToolGuardAutoConfigurationTest {
             assertNotNull(context.getBean(AuditLogFormatter.class));
             assertNotNull(context.getBean(Slf4jAuditToolExecutionListener.class));
             assertEquals(InMemoryToolExecutionStore.class, context.getBean(ToolExecutionStore.class).getClass());
+            assertEquals(InMemoryToolRateLimiter.class, context.getBean(ToolRateLimiter.class).getClass());
+            assertEquals(InMemoryToolCircuitBreaker.class, context.getBean(ToolCircuitBreaker.class).getClass());
 
             ToolSession.Builder builder = factory.newSession("account-1")
                 .bindParameter("disposalId", "disp-42");
@@ -202,5 +209,58 @@ class ToolGuardAutoConfigurationTest {
                 ToolGuardRetentionCleaner cleaner = context.getBean(ToolGuardRetentionCleaner.class);
                 org.junit.jupiter.api.Assertions.assertTrue(cleaner.isRunning());
             });
+    }
+
+    @Test
+    void sharesAutoConfiguredRateLimiterAndCircuitBreakerAcrossSessionsAndRecordsMetrics() {
+        contextRunner.run(context -> {
+            ToolSessionFactory factory = context.getBean(ToolSessionFactory.class);
+            MeterRegistry meters = context.getBean(MeterRegistry.class);
+
+            ToolPolicy rlPolicy = ToolPolicy.builder("shared_search")
+                .maxCalls(5)
+                .rateLimit(2, Duration.ofMinutes(1))
+                .build();
+            ToolPolicy cbPolicy = ToolPolicy.builder("shared_upstream")
+                .maxCalls(5)
+                .circuitBreaker(2, Duration.ofMinutes(1))
+                .build();
+
+            ToolSession session1 = factory.newSession("tenant-shared")
+                .registerTool(rlPolicy, args -> ToolExecutionOutcome.completed(Map.of("ok", true)))
+                .registerTool(cbPolicy, args -> {
+                    throw new UncertainExecutionException("upstream timeout");
+                })
+                .build();
+            ToolSession session2 = factory.newSession("tenant-shared")
+                .registerTool(rlPolicy, args -> ToolExecutionOutcome.completed(Map.of("ok", true)))
+                .registerTool(cbPolicy, args -> ToolExecutionOutcome.completed(Map.of("ok", true)))
+                .build();
+
+            assertEquals(ToolExecutionStatus.COMPLETED, session1.execute("shared_search", Map.of()).status());
+            assertEquals(ToolExecutionStatus.COMPLETED, session2.execute("shared_search", Map.of()).status());
+            GuardrailException rlBlocked = assertThrows(
+                GuardrailException.class,
+                () -> session2.execute("shared_search", Map.of())
+            );
+            assertEquals(ViolationCode.RATE_LIMITED, rlBlocked.violation().code());
+
+            assertEquals(ToolExecutionStatus.PENDING, session1.execute("shared_upstream", Map.of()).status());
+            assertEquals(ToolExecutionStatus.PENDING, session1.execute("shared_upstream", Map.of()).status());
+            GuardrailException cbBlocked = assertThrows(
+                GuardrailException.class,
+                () -> session2.execute("shared_upstream", Map.of())
+            );
+            assertEquals(ViolationCode.CIRCUIT_OPEN, cbBlocked.violation().code());
+
+            assertEquals(
+                1.0,
+                meters.get("toolguard.tool.violations").tag("tool", "shared_search").tag("code", "RATE_LIMITED").counter().count()
+            );
+            assertEquals(
+                1.0,
+                meters.get("toolguard.tool.violations").tag("tool", "shared_upstream").tag("code", "CIRCUIT_OPEN").counter().count()
+            );
+        });
     }
 }

@@ -46,4 +46,16 @@ public @interface GuardedTool {
      * Exceeding this timeout cancels execution and persists/records a {@code PENDING} outcome.
      */
     long timeoutMs() default 0;
+
+    /** Maximum calls allowed within {@link #rateLimitWindowMs()} ({@code 0} disables rate limiting). */
+    int rateLimitMaxCalls() default 0;
+
+    /** Sliding-window duration in milliseconds for {@link #rateLimitMaxCalls()} ({@code 0} disables rate limiting). */
+    long rateLimitWindowMs() default 0;
+
+    /** Consecutive failures/PENDING outcomes required to open the circuit breaker ({@code 0} disables circuit breaking). */
+    int circuitBreakerFailureThreshold() default 0;
+
+    /** Cooldown duration in milliseconds before transitioning from OPEN to HALF_OPEN ({@code 0} disables circuit breaking). */
+    long circuitBreakerOpenDurationMs() default 0;
 }

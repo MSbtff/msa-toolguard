@@ -42,6 +42,22 @@
     "executionTimeoutMs": {
       "type": ["integer", "null"],
       "minimum": 1
+    },
+    "rateLimitMaxCalls": {
+      "type": ["integer", "null"],
+      "minimum": 1
+    },
+    "rateLimitWindowMs": {
+      "type": ["integer", "null"],
+      "minimum": 1
+    },
+    "circuitBreakerFailureThreshold": {
+      "type": ["integer", "null"],
+      "minimum": 1
+    },
+    "circuitBreakerOpenDurationMs": {
+      "type": ["integer", "null"],
+      "minimum": 1
     }
   }
 }
