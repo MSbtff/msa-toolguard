@@ -31,6 +31,8 @@ public final class ToolSession {
     private final ToolExecutionStore executionStore;
     private final ToolExecutionListener listener;
     private final ApprovalGate approvalGate;
+    private final ToolRateLimiter rateLimiter;
+    private final ToolCircuitBreaker circuitBreaker;
     private final Clock clock;
     private final Instant sessionDeadline;
     private final EvidenceLedger evidenceLedger;
@@ -47,6 +49,8 @@ public final class ToolSession {
         this.executionStore = builder.executionStore;
         this.listener = builder.listener;
         this.approvalGate = builder.approvalGate;
+        this.rateLimiter = builder.rateLimiter != null ? builder.rateLimiter : new InMemoryToolRateLimiter(builder.clock);
+        this.circuitBreaker = builder.circuitBreaker != null ? builder.circuitBreaker : new InMemoryToolCircuitBreaker(builder.clock);
         this.clock = builder.clock;
         this.sessionDeadline = builder.sessionTimeout == null ? null : builder.clock.instant().plus(builder.sessionTimeout);
         this.evidenceLedger = new EvidenceLedger(builder.clock);
@@ -77,6 +81,7 @@ public final class ToolSession {
         String safeToolName = toolName == null ? "" : toolName;
         ToolPolicy policy = null;
         boolean budgetReserved = false;
+        boolean circuitAcquired = false;
         try {
             if (sessionDeadline != null && !clock.instant().isBefore(sessionDeadline)) {
                 throw deny(ViolationCode.SESSION_TIMEOUT, safeToolName,
@@ -138,6 +143,8 @@ public final class ToolSession {
                 if (replayed.isPresent()) {
                     outcome = syncReplayedEvidence(activePolicy, normalizedRequestId, replayed.get());
                 } else {
+                    circuitAcquired = acquireCircuitPermission(activePolicy);
+                    enforceRateLimit(activePolicy);
                     if (needsApproval) {
                         enforceApproval(safeToolName, normalizedRequestId, payloadDigest, resolvedArgs);
                     }
@@ -148,15 +155,26 @@ public final class ToolSession {
                         payloadDigest,
                         () -> invokeAndRecord(activePolicy, registered.handler(), resolvedArgs, normalizedRequestId)
                     );
+                    if (outcome.replayed()) {
+                        releaseCircuitIfAcquired(activePolicy, circuitAcquired);
+                        circuitAcquired = false;
+                    } else {
+                        recordCircuitOutcome(activePolicy, circuitAcquired, outcome);
+                        circuitAcquired = false;
+                    }
                     if (outcome.replayed() || outcome.evidenceId() == null) {
                         outcome = syncReplayedEvidence(activePolicy, normalizedRequestId, outcome);
                     }
                 }
             } else {
+                circuitAcquired = acquireCircuitPermission(activePolicy);
+                enforceRateLimit(activePolicy);
                 if (needsApproval) {
                     enforceApproval(safeToolName, null, payloadDigest, resolvedArgs);
                 }
                 outcome = invokeAndRecord(activePolicy, registered.handler(), resolvedArgs, null);
+                recordCircuitOutcome(activePolicy, circuitAcquired, outcome);
+                circuitAcquired = false;
             }
 
             listener.onEvent(new ToolExecutionEvent(
@@ -170,6 +188,9 @@ public final class ToolSession {
             ));
             return outcome;
         } catch (GuardrailException blocked) {
+            if (circuitAcquired && policy != null) {
+                circuitBreaker.releasePermission(scopeKey, safeToolName);
+            }
             if (budgetReserved && policy != null) {
                 releaseBudget(policy);
             }
@@ -184,6 +205,9 @@ public final class ToolSession {
             ));
             throw blocked;
         } catch (RuntimeException | Error unexpected) {
+            if (circuitAcquired && policy != null && policy.circuitBreaker() != null) {
+                circuitBreaker.recordFailure(scopeKey, safeToolName, policy.circuitBreaker());
+            }
             try {
                 listener.onEvent(new ToolExecutionEvent(
                     sessionId,
@@ -198,6 +222,65 @@ public final class ToolSession {
                 unexpected.addSuppressed(listenerError);
             }
             throw unexpected;
+        }
+    }
+
+    private void enforceRateLimit(ToolPolicy policy) {
+        RateLimitPolicy rateLimit = policy.rateLimit();
+        if (rateLimit == null) {
+            return;
+        }
+        ToolRateLimiter.Decision decision = Objects.requireNonNull(
+            rateLimiter.tryAcquire(scopeKey, policy.name(), rateLimit),
+            "rateLimiter returned null Decision"
+        );
+        if (!decision.allowed()) {
+            long retryMs = decision.retryAfter().toMillis();
+            throw deny(
+                ViolationCode.RATE_LIMITED,
+                policy.name(),
+                "Tool '" + policy.name() + "' exceeded rate limit (" + rateLimit.maxCalls()
+                    + " calls per " + rateLimit.window().toMillis() + "ms)",
+                "Wait at least " + retryMs + "ms before retrying '" + policy.name() + "'."
+            );
+        }
+    }
+
+    private boolean acquireCircuitPermission(ToolPolicy policy) {
+        CircuitBreakerPolicy cbPolicy = policy.circuitBreaker();
+        if (cbPolicy == null) {
+            return false;
+        }
+        ToolCircuitBreaker.Decision decision = Objects.requireNonNull(
+            circuitBreaker.tryAcquirePermission(scopeKey, policy.name(), cbPolicy),
+            "circuitBreaker returned null Decision"
+        );
+        if (!decision.allowed()) {
+            long retryMs = decision.retryAfter().toMillis();
+            throw deny(
+                ViolationCode.CIRCUIT_OPEN,
+                policy.name(),
+                "Circuit breaker for tool '" + policy.name() + "' is " + decision.state(),
+                "Wait at least " + retryMs + "ms before retrying '" + policy.name() + "'."
+            );
+        }
+        return true;
+    }
+
+    private void recordCircuitOutcome(ToolPolicy policy, boolean acquired, ToolExecutionOutcome outcome) {
+        if (!acquired || policy.circuitBreaker() == null) {
+            return;
+        }
+        if (outcome.status() == ToolExecutionStatus.PENDING) {
+            circuitBreaker.recordFailure(scopeKey, policy.name(), policy.circuitBreaker());
+        } else {
+            circuitBreaker.recordSuccess(scopeKey, policy.name());
+        }
+    }
+
+    private void releaseCircuitIfAcquired(ToolPolicy policy, boolean acquired) {
+        if (acquired) {
+            circuitBreaker.releasePermission(scopeKey, policy.name());
         }
     }
 
@@ -431,6 +514,8 @@ public final class ToolSession {
         private ToolExecutionStore executionStore = new InMemoryToolExecutionStore();
         private ToolExecutionListener listener = ToolExecutionListener.NOOP;
         private ApprovalGate approvalGate = ApprovalGate.DENY_ALL;
+        private ToolRateLimiter rateLimiter;
+        private ToolCircuitBreaker circuitBreaker;
         private Duration sessionTimeout;
         private Clock clock = Clock.systemUTC();
 
@@ -498,6 +583,16 @@ public final class ToolSession {
 
         public Builder approvalGate(ApprovalGate approvalGate) {
             this.approvalGate = Objects.requireNonNull(approvalGate, "approvalGate");
+            return this;
+        }
+
+        public Builder rateLimiter(ToolRateLimiter rateLimiter) {
+            this.rateLimiter = Objects.requireNonNull(rateLimiter, "rateLimiter");
+            return this;
+        }
+
+        public Builder circuitBreaker(ToolCircuitBreaker circuitBreaker) {
+            this.circuitBreaker = Objects.requireNonNull(circuitBreaker, "circuitBreaker");
             return this;
         }
 

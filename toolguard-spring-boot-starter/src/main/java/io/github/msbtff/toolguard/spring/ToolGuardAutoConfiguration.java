@@ -3,9 +3,13 @@ package io.github.msbtff.toolguard.spring;
 import io.github.msbtff.toolguard.core.ApprovalGate;
 import io.github.msbtff.toolguard.core.AuditLogFormatter;
 import io.github.msbtff.toolguard.core.InMemoryApprovalGate;
+import io.github.msbtff.toolguard.core.InMemoryToolCircuitBreaker;
 import io.github.msbtff.toolguard.core.InMemoryToolExecutionStore;
+import io.github.msbtff.toolguard.core.InMemoryToolRateLimiter;
+import io.github.msbtff.toolguard.core.ToolCircuitBreaker;
 import io.github.msbtff.toolguard.core.ToolExecutionListener;
 import io.github.msbtff.toolguard.core.ToolExecutionStore;
+import io.github.msbtff.toolguard.core.ToolRateLimiter;
 import io.github.msbtff.toolguard.spring.store.JdbcApprovalGate;
 import io.github.msbtff.toolguard.spring.store.JdbcToolExecutionStore;
 import io.github.msbtff.toolguard.spring.store.RedisApprovalGate;
@@ -48,17 +52,33 @@ public class ToolGuardAutoConfiguration {
 
     @Bean
     @ConditionalOnMissingBean
+    public ToolRateLimiter toolRateLimiter() {
+        return new InMemoryToolRateLimiter();
+    }
+
+    @Bean
+    @ConditionalOnMissingBean
+    public ToolCircuitBreaker toolCircuitBreaker() {
+        return new InMemoryToolCircuitBreaker();
+    }
+
+    @Bean
+    @ConditionalOnMissingBean
     public ToolSessionFactory toolSessionFactory(
         ToolGuardProperties properties,
         ToolExecutionStore executionStore,
         ObjectProvider<ToolExecutionListener> listeners,
-        ObjectProvider<ApprovalGate> approvalGate
+        ObjectProvider<ApprovalGate> approvalGate,
+        ToolRateLimiter rateLimiter,
+        ToolCircuitBreaker circuitBreaker
     ) {
         return new ToolSessionFactory(
             properties,
             executionStore,
             listeners.orderedStream().toList(),
-            approvalGate.getIfAvailable(() -> ApprovalGate.DENY_ALL)
+            approvalGate.getIfAvailable(() -> ApprovalGate.DENY_ALL),
+            rateLimiter,
+            circuitBreaker
         );
     }
 

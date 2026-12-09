@@ -47,6 +47,26 @@ public final class AnnotatedToolBinder {
                     "@GuardedTool timeoutMs must be >= 0: " + method
                 );
             }
+            if (annotation.rateLimitMaxCalls() < 0 || annotation.rateLimitWindowMs() < 0) {
+                throw new IllegalArgumentException(
+                    "@GuardedTool rate limit values must be >= 0: " + method
+                );
+            }
+            if ((annotation.rateLimitMaxCalls() > 0) != (annotation.rateLimitWindowMs() > 0)) {
+                throw new IllegalArgumentException(
+                    "@GuardedTool rateLimitMaxCalls and rateLimitWindowMs must both be > 0 when rate limiting is enabled: " + method
+                );
+            }
+            if (annotation.circuitBreakerFailureThreshold() < 0 || annotation.circuitBreakerOpenDurationMs() < 0) {
+                throw new IllegalArgumentException(
+                    "@GuardedTool circuit breaker values must be >= 0: " + method
+                );
+            }
+            if ((annotation.circuitBreakerFailureThreshold() > 0) != (annotation.circuitBreakerOpenDurationMs() > 0)) {
+                throw new IllegalArgumentException(
+                    "@GuardedTool circuitBreakerFailureThreshold and circuitBreakerOpenDurationMs must both be > 0 when circuit breaking is enabled: " + method
+                );
+            }
             ToolPolicy.Builder policyBuilder = ToolPolicy.builder(annotation.name())
                 .accessLevel(annotation.accessLevel())
                 .maxCalls(annotation.maxCalls())
@@ -57,6 +77,18 @@ public final class AnnotatedToolBinder {
 
             if (annotation.timeoutMs() > 0) {
                 policyBuilder.executionTimeout(Duration.ofMillis(annotation.timeoutMs()));
+            }
+            if (annotation.rateLimitMaxCalls() > 0) {
+                policyBuilder.rateLimit(
+                    annotation.rateLimitMaxCalls(),
+                    Duration.ofMillis(annotation.rateLimitWindowMs())
+                );
+            }
+            if (annotation.circuitBreakerFailureThreshold() > 0) {
+                policyBuilder.circuitBreaker(
+                    annotation.circuitBreakerFailureThreshold(),
+                    Duration.ofMillis(annotation.circuitBreakerOpenDurationMs())
+                );
             }
 
             if (annotation.idempotency() == IdempotencyMode.REQUIRED || annotation.requireIdempotencyKey()) {

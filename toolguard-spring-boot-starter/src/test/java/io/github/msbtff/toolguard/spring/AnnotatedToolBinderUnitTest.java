@@ -84,6 +84,50 @@ class AnnotatedToolBinderUnitTest {
             }
             return ToolExecutionOutcome.completed(Map.of("ok", true));
         }
+
+        @GuardedTool(
+            name = "resilient_lookup",
+            accessLevel = AccessLevel.READ_ONLY,
+            maxCalls = 10,
+            rateLimitMaxCalls = 2,
+            rateLimitWindowMs = 60000,
+            circuitBreakerFailureThreshold = 2,
+            circuitBreakerOpenDurationMs = 60000
+        )
+        public ToolExecutionOutcome resilientLookup(Map<String, Object> args) {
+            if (Boolean.TRUE.equals(args.get("fail"))) {
+                throw new IllegalStateException("downstream unavailable");
+            }
+            return ToolExecutionOutcome.completed(Map.of("ok", true));
+        }
+    }
+
+    static class NegativeRateLimitTool {
+        @GuardedTool(name = "neg_rl", rateLimitMaxCalls = -1, rateLimitWindowMs = 1000)
+        public ToolExecutionOutcome negRl(Map<String, Object> args) {
+            return ToolExecutionOutcome.completed(Map.of());
+        }
+    }
+
+    static class HalfRateLimitTool {
+        @GuardedTool(name = "half_rl", rateLimitMaxCalls = 2)
+        public ToolExecutionOutcome halfRl(Map<String, Object> args) {
+            return ToolExecutionOutcome.completed(Map.of());
+        }
+    }
+
+    static class NegativeCircuitBreakerTool {
+        @GuardedTool(name = "neg_cb", circuitBreakerFailureThreshold = 2, circuitBreakerOpenDurationMs = -10)
+        public ToolExecutionOutcome negCb(Map<String, Object> args) {
+            return ToolExecutionOutcome.completed(Map.of());
+        }
+    }
+
+    static class HalfCircuitBreakerTool {
+        @GuardedTool(name = "half_cb", circuitBreakerOpenDurationMs = 5000)
+        public ToolExecutionOutcome halfCb(Map<String, Object> args) {
+            return ToolExecutionOutcome.completed(Map.of());
+        }
     }
 
     static class NegativeTimeoutTool {
@@ -197,5 +241,49 @@ class AnnotatedToolBinderUnitTest {
         gate.grant("acct-ann", "approved_slow_write", Map.of("hang", true), "ops", Duration.ofMinutes(1));
         ToolExecutionOutcome pendingTimeout = approvalSession.execute("approved_slow_write", Map.of("hang", true), "req-ann-1");
         assertEquals(ToolExecutionStatus.PENDING, pendingTimeout.status());
+    }
+
+    @Test
+    void bindsResilienceAttributesAndRejectsInvalidResilienceAnnotations() {
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> AnnotatedToolBinder.registerAll(ToolSession.builder(), new NegativeRateLimitTool())
+        );
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> AnnotatedToolBinder.registerAll(ToolSession.builder(), new HalfRateLimitTool())
+        );
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> AnnotatedToolBinder.registerAll(ToolSession.builder(), new NegativeCircuitBreakerTool())
+        );
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> AnnotatedToolBinder.registerAll(ToolSession.builder(), new HalfCircuitBreakerTool())
+        );
+
+        ToolSession.Builder rlBuilder = ToolSession.builder().scopeKey("acct-rl-ann").maxTotalCalls(10);
+        AnnotatedToolBinder.registerAll(rlBuilder, new DeclarativeTools());
+        ToolSession rlSession = rlBuilder.build();
+
+        assertEquals(ToolExecutionStatus.COMPLETED, rlSession.execute("resilient_lookup", Map.of()).status());
+        assertEquals(ToolExecutionStatus.COMPLETED, rlSession.execute("resilient_lookup", Map.of()).status());
+        GuardrailException rateLimited = assertThrows(
+            GuardrailException.class,
+            () -> rlSession.execute("resilient_lookup", Map.of())
+        );
+        assertEquals(ViolationCode.RATE_LIMITED, rateLimited.violation().code());
+
+        ToolSession.Builder cbBuilder = ToolSession.builder().scopeKey("acct-cb-ann").maxTotalCalls(10);
+        AnnotatedToolBinder.registerAll(cbBuilder, new DeclarativeTools());
+        ToolSession cbSession = cbBuilder.build();
+
+        assertThrows(IllegalStateException.class, () -> cbSession.execute("resilient_lookup", Map.of("fail", true)));
+        assertThrows(IllegalStateException.class, () -> cbSession.execute("resilient_lookup", Map.of("fail", true)));
+        GuardrailException circuitOpen = assertThrows(
+            GuardrailException.class,
+            () -> cbSession.execute("resilient_lookup", Map.of())
+        );
+        assertEquals(ViolationCode.CIRCUIT_OPEN, circuitOpen.violation().code());
     }
 }

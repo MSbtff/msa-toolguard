@@ -22,6 +22,12 @@ from .models import (
     ViolationCode,
 )
 from .policy import ToolPolicy
+from .resilience import (
+    InMemoryToolCircuitBreaker,
+    InMemoryToolRateLimiter,
+    ToolCircuitBreaker,
+    ToolRateLimiter,
+)
 from .store import InMemoryToolExecutionStore, ToolExecutionStore
 
 ToolHandler = Callable[[dict[str, Any]], ToolExecutionOutcome]
@@ -40,6 +46,8 @@ class ToolSession:
         execution_store: ToolExecutionStore | None = None,
         listeners: list[ToolExecutionListener] | None = None,
         approval_gate: ApprovalGate | None = None,
+        rate_limiter: ToolRateLimiter | None = None,
+        circuit_breaker: ToolCircuitBreaker | None = None,
         session_timeout_seconds: float | None = None,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
@@ -56,6 +64,8 @@ class ToolSession:
         self._listeners: list[ToolExecutionListener] = list(listeners or [])
         self._approval_gate: ApprovalGate = approval_gate or DENY_ALL_APPROVAL_GATE
         self._clock: Callable[[], datetime] = clock or (lambda: datetime.now(timezone.utc))
+        self._rate_limiter: ToolRateLimiter = rate_limiter or InMemoryToolRateLimiter(clock=self._clock)
+        self._circuit_breaker: ToolCircuitBreaker = circuit_breaker or InMemoryToolCircuitBreaker(clock=self._clock)
         self._session_deadline: datetime | None = (
             self._clock() + timedelta(seconds=session_timeout_seconds)
             if session_timeout_seconds is not None
@@ -90,6 +100,7 @@ class ToolSession:
         safe_name = "" if tool_name is None else str(tool_name)
         policy: ToolPolicy | None = None
         budget_reserved = False
+        circuit_acquired = False
         try:
             if self._session_deadline is not None and self._clock() >= self._session_deadline:
                 raise self._deny(
@@ -156,6 +167,8 @@ class ToolSession:
                 if replayed is not None:
                     outcome = self._sync_replayed_evidence(policy, normalized_request_id, replayed)
                 else:
+                    circuit_acquired = self._acquire_circuit_permission(policy)
+                    self._enforce_rate_limit(policy)
                     if needs_approval:
                         self._enforce_approval(safe_name, normalized_request_id, payload_digest, resolved_args)
                     outcome = self.execution_store.execute_idempotent(
@@ -165,13 +178,24 @@ class ToolSession:
                         payload_digest,
                         lambda: self._invoke_and_record(policy, handler, resolved_args, normalized_request_id),
                     )
+                    if outcome.replayed:
+                        if circuit_acquired:
+                            self._release_circuit_permission(safe_name)
+                            circuit_acquired = False
+                    else:
+                        self._record_circuit_outcome(policy, circuit_acquired, outcome)
+                        circuit_acquired = False
                     if outcome.replayed or outcome.evidence_id is None:
                         outcome = self._sync_replayed_evidence(policy, normalized_request_id, outcome)
             else:
+                circuit_acquired = self._acquire_circuit_permission(policy)
+                self._enforce_rate_limit(policy)
                 if needs_approval:
                     assert payload_digest is not None
                     self._enforce_approval(safe_name, None, payload_digest, resolved_args)
                 outcome = self._invoke_and_record(policy, handler, resolved_args, None)
+                self._record_circuit_outcome(policy, circuit_acquired, outcome)
+                circuit_acquired = False
 
             self._emit(
                 ToolExecutionEvent(
@@ -186,6 +210,8 @@ class ToolSession:
             )
             return outcome
         except GuardrailError as blocked:
+            if circuit_acquired and policy is not None:
+                self._release_circuit_permission(safe_name)
             if budget_reserved and policy is not None:
                 self._release_budget(policy)
             self._emit(
@@ -201,6 +227,8 @@ class ToolSession:
             )
             raise
         except Exception:
+            if circuit_acquired and policy is not None and policy.circuit_breaker is not None:
+                self._circuit_breaker.record_failure(self.scope_key, safe_name, policy.circuit_breaker)
             try:
                 self._emit(
                     ToolExecutionEvent(
@@ -216,6 +244,44 @@ class ToolSession:
             except Exception:
                 pass
             raise
+
+    def _enforce_rate_limit(self, policy: ToolPolicy) -> None:
+        if policy.rate_limit is None:
+            return
+        decision = self._rate_limiter.try_acquire(self.scope_key, policy.name, policy.rate_limit)
+        if not decision.allowed:
+            raise self._deny(
+                ViolationCode.RATE_LIMITED,
+                policy.name,
+                f"Tool '{policy.name}' exceeded rate limit ({policy.rate_limit.max_calls} calls per {policy.rate_limit.window_ms}ms)",
+                f"Wait at least {decision.retry_after_ms}ms before retrying '{policy.name}'.",
+            )
+
+    def _acquire_circuit_permission(self, policy: ToolPolicy) -> bool:
+        if policy.circuit_breaker is None:
+            return False
+        decision = self._circuit_breaker.try_acquire_permission(self.scope_key, policy.name, policy.circuit_breaker)
+        if not decision.allowed:
+            raise self._deny(
+                ViolationCode.CIRCUIT_OPEN,
+                policy.name,
+                f"Circuit breaker for tool '{policy.name}' is {decision.state.value}",
+                f"Wait at least {decision.retry_after_ms}ms before retrying '{policy.name}'.",
+            )
+        return True
+
+    def _record_circuit_outcome(self, policy: ToolPolicy, acquired: bool, outcome: ToolExecutionOutcome) -> None:
+        if not acquired or policy.circuit_breaker is None:
+            return
+        if outcome.status == ToolExecutionStatus.PENDING:
+            self._circuit_breaker.record_failure(self.scope_key, policy.name, policy.circuit_breaker)
+        else:
+            self._circuit_breaker.record_success(self.scope_key, policy.name)
+
+    def _release_circuit_permission(self, tool_name: str) -> None:
+        releaser = getattr(self._circuit_breaker, "release_permission", None)
+        if callable(releaser):
+            releaser(self.scope_key, tool_name)
 
     def _enforce_approval(
         self,
