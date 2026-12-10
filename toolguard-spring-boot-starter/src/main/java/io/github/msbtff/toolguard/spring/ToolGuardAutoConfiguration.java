@@ -9,6 +9,7 @@ import io.github.msbtff.toolguard.core.InMemoryToolRateLimiter;
 import io.github.msbtff.toolguard.core.ToolCircuitBreaker;
 import io.github.msbtff.toolguard.core.ToolExecutionListener;
 import io.github.msbtff.toolguard.core.ToolExecutionStore;
+import io.github.msbtff.toolguard.core.ToolPolicyBundle;
 import io.github.msbtff.toolguard.core.ToolRateLimiter;
 import io.github.msbtff.toolguard.spring.store.JdbcApprovalGate;
 import io.github.msbtff.toolguard.spring.store.JdbcToolExecutionStore;
@@ -17,6 +18,9 @@ import io.github.msbtff.toolguard.spring.store.RedisToolCircuitBreaker;
 import io.github.msbtff.toolguard.spring.store.RedisToolExecutionStore;
 import io.github.msbtff.toolguard.spring.store.RedisToolRateLimiter;
 import io.micrometer.core.instrument.MeterRegistry;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import javax.sql.DataSource;
 import org.springframework.beans.factory.ObjectProvider;
@@ -28,6 +32,8 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.context.properties.EnableConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+import org.springframework.core.io.Resource;
+import org.springframework.core.io.ResourceLoader;
 import org.springframework.data.redis.core.StringRedisTemplate;
 
 @AutoConfiguration(afterName = {
@@ -50,6 +56,24 @@ public class ToolGuardAutoConfiguration {
     @ConditionalOnMissingBean
     public AuditLogFormatter auditLogFormatter(ToolGuardProperties properties) {
         return new AuditLogFormatter(properties.getAudit().getRedactKeys());
+    }
+
+    @Bean
+    @ConditionalOnMissingBean
+    @ConditionalOnProperty(prefix = "toolguard", name = "policy-bundle-location")
+    public ToolPolicyBundle toolPolicyBundle(ToolGuardProperties properties, ResourceLoader resourceLoader)
+        throws IOException {
+        String location = properties.getPolicyBundleLocation();
+        if (location == null || location.isBlank()) {
+            throw new IllegalStateException("toolguard.policy-bundle-location must not be blank");
+        }
+        Resource resource = resourceLoader.getResource(location);
+        if (!resource.exists()) {
+            throw new IllegalStateException("ToolGuard policy bundle resource does not exist: " + location);
+        }
+        try (InputStream in = resource.getInputStream()) {
+            return ToolPolicyBundle.fromContractJson(new String(in.readAllBytes(), StandardCharsets.UTF_8));
+        }
     }
 
     @Bean

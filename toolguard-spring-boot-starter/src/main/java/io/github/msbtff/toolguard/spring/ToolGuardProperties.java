@@ -15,6 +15,7 @@ public class ToolGuardProperties {
     private int defaultMaxTotalCalls = 50;
     private AccessLevel defaultAccessLevel = AccessLevel.READ_ONLY;
     private Duration defaultSessionTimeout;
+    private String policyBundleLocation;
     private StoreProperties store = new StoreProperties();
     private ApprovalProperties approval = new ApprovalProperties();
     private ResilienceProperties resilience = new ResilienceProperties();
@@ -51,6 +52,14 @@ public class ToolGuardProperties {
 
     public void setDefaultSessionTimeout(Duration defaultSessionTimeout) {
         this.defaultSessionTimeout = defaultSessionTimeout;
+    }
+
+    public String getPolicyBundleLocation() {
+        return policyBundleLocation;
+    }
+
+    public void setPolicyBundleLocation(String policyBundleLocation) {
+        this.policyBundleLocation = policyBundleLocation;
     }
 
     public StoreProperties getStore() {

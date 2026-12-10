@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/MSbtff/msa-toolguard/contracts/tool-policy-bundle-v1.schema.json",
+  "title": "ToolPolicyBundleV1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["bundleVersion", "policies"],
+  "properties": {
+    "bundleVersion": {
+      "type": "integer",
+      "const": 1
+    },
+    "name": {
+      "type": ["string", "null"],
+      "minLength": 1
+    },
+    "defaults": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "maxAccessLevel": {
+          "type": ["string", "null"],
+          "enum": ["READ_ONLY", "MUTATING", null]
+        },
+        "maxTotalCalls": {
+          "type": ["integer", "null"],
+          "minimum": 1
+        },
+        "sessionTimeoutMs": {
+          "type": ["integer", "null"],
+          "minimum": 1
+        }
+      }
+    },
+    "policies": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "./tool-policy-v1.schema.json"
+      }
+    }
+  }
+}

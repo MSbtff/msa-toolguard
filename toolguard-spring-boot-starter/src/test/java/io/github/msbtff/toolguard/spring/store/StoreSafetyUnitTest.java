@@ -208,6 +208,9 @@ class StoreSafetyUnitTest {
         assertEquals(Duration.ofSeconds(15), props.getResilience().getRedis().getProbeLeaseTimeout());
         assertEquals(Duration.ofHours(6), props.getResilience().getRedis().getCircuitStateTtl());
 
+        props.setPolicyBundleLocation("classpath:toolguard-policies.json");
+        assertEquals("classpath:toolguard-policies.json", props.getPolicyBundleLocation());
+
         String rlHash1 = RedisToolRateLimiter.compositeKeyHash("a::b", "c");
         String rlHash2 = RedisToolRateLimiter.compositeKeyHash("a", "b::c");
         assertNotEquals(rlHash1, rlHash2);

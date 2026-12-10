@@ -17,16 +17,20 @@ import io.github.msbtff.toolguard.core.ToolExecutionOutcome;
 import io.github.msbtff.toolguard.core.ToolExecutionStatus;
 import io.github.msbtff.toolguard.core.ToolExecutionStore;
 import io.github.msbtff.toolguard.core.ToolPolicy;
+import io.github.msbtff.toolguard.core.ToolPolicyBundle;
 import io.github.msbtff.toolguard.core.ToolRateLimiter;
 import io.github.msbtff.toolguard.core.ToolSession;
 import io.github.msbtff.toolguard.core.UncertainExecutionException;
 import io.github.msbtff.toolguard.core.ViolationCode;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import java.nio.file.Path;
 import java.time.Duration;
+import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
 
@@ -313,5 +317,52 @@ class ToolGuardAutoConfigurationTest {
                 assertEquals(customLimiter, context.getBean(ToolRateLimiter.class));
                 assertEquals(customBreaker, context.getBean(ToolCircuitBreaker.class));
             });
+    }
+
+    @Test
+    void autoConfiguresPolicyBundleFromLocationAndFailsFastWhenMissing(@TempDir Path tempDir) throws Exception {
+        Path bundleFile = tempDir.resolve("policies.json");
+        ToolPolicyBundle source = ToolPolicyBundle.of(
+            "spring-bundle",
+            new ToolPolicyBundle.SessionDefaults(AccessLevel.READ_ONLY, 5, Duration.ofSeconds(30)),
+            List.of(
+                ToolPolicy.builder("lookup_item")
+                    .maxCalls(2)
+                    .denyRule(io.github.msbtff.toolguard.core.DenyRules.forbidKeys(java.util.Set.of("authorization")))
+                    .build()
+            )
+        );
+        source.save(bundleFile);
+
+        new ApplicationContextRunner()
+            .withConfiguration(AutoConfigurations.of(ToolGuardAutoConfiguration.class))
+            .run(context -> org.junit.jupiter.api.Assertions.assertTrue(
+                context.getBeansOfType(ToolPolicyBundle.class).isEmpty()
+            ));
+
+        new ApplicationContextRunner()
+            .withConfiguration(AutoConfigurations.of(ToolGuardAutoConfiguration.class))
+            .withPropertyValues("toolguard.policy-bundle-location=" + bundleFile.toUri())
+            .run(context -> {
+                ToolPolicyBundle loaded = context.getBean(ToolPolicyBundle.class);
+                assertEquals(source, loaded);
+                ToolSessionFactory factory = context.getBean(ToolSessionFactory.class);
+                ToolSession.Builder builder = factory.newSession("tenant-bundle");
+                loaded.registerAll(builder, Map.of(
+                    "lookup_item", args -> ToolExecutionOutcome.completed(Map.of("ok", true))
+                ));
+                ToolSession session = builder.build();
+                GuardrailException denied = assertThrows(
+                    GuardrailException.class,
+                    () -> session.execute("lookup_item", Map.of("Authorization", "Bearer leak"))
+                );
+                assertEquals(ViolationCode.POLICY_DENIED, denied.violation().code());
+                assertEquals(ToolExecutionStatus.COMPLETED, session.execute("lookup_item", Map.of()).status());
+            });
+
+        new ApplicationContextRunner()
+            .withConfiguration(AutoConfigurations.of(ToolGuardAutoConfiguration.class))
+            .withPropertyValues("toolguard.policy-bundle-location=file:" + tempDir.resolve("does-not-exist.json"))
+            .run(context -> assertNotNull(context.getStartupFailure()));
     }
 }

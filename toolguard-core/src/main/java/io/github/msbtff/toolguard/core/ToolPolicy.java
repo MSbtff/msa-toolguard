@@ -137,6 +137,17 @@ public record ToolPolicy(
         map.put("boundParameters", List.copyOf(boundParameters));
         map.put("requireIdempotencyKey", requireIdempotencyKey);
         map.put("evidencePrefix", evidencePrefix);
+        List<Map<String, Object>> serializedRules = new ArrayList<>(denyRules.size());
+        for (DenyRule rule : denyRules) {
+            if (!(rule instanceof DeclarativeDenyRule declarative)) {
+                throw new IllegalStateException(
+                    "Cannot serialize non-declarative custom DenyRule for tool '" + name
+                        + "'; use DenyRules.* declarative rules for contract serialization"
+                );
+            }
+            serializedRules.add(declarative.toContractMap());
+        }
+        map.put("denyRules", Collections.unmodifiableList(serializedRules));
         map.put("requireApproval", requireApproval);
         map.put("executionTimeoutMs", executionTimeout == null ? null : executionTimeout.toMillis());
         map.put("rateLimitMaxCalls", rateLimit == null ? null : rateLimit.maxCalls());
@@ -166,6 +177,7 @@ public record ToolPolicy(
         boolean requireIdempotencyKey = optionalBoolean(payload, "requireIdempotencyKey", level == AccessLevel.MUTATING);
         Object rawPrefix = payload.get("evidencePrefix");
         String prefix = rawPrefix == null ? "E" : String.valueOf(rawPrefix);
+        List<DenyRule> denyRules = optionalDenyRules(payload);
         boolean requireApproval = optionalBoolean(payload, "requireApproval", false);
         Duration executionTimeout = optionalPositiveDurationMs(payload, "executionTimeoutMs");
         RateLimitPolicy rateLimit = optionalRateLimit(payload);
@@ -178,7 +190,7 @@ public record ToolPolicy(
             boundParameters,
             requireIdempotencyKey,
             prefix,
-            List.of(),
+            denyRules,
             requireApproval,
             null,
             executionTimeout,
@@ -192,6 +204,28 @@ public record ToolPolicy(
      */
     public static ToolPolicy fromContractJson(String json) {
         return fromContractMap(CanonicalJson.parseObject(json));
+    }
+
+    private static List<DenyRule> optionalDenyRules(Map<String, Object> payload) {
+        Object value = payload.get("denyRules");
+        if (value == null) {
+            return List.of();
+        }
+        if (!(value instanceof List<?> list)) {
+            throw new IllegalArgumentException("Field 'denyRules' must be a list of rule objects");
+        }
+        List<DenyRule> rules = new ArrayList<>(list.size());
+        for (Object item : list) {
+            if (!(item instanceof Map<?, ?> rawMap)) {
+                throw new IllegalArgumentException("Field 'denyRules' elements must be JSON objects");
+            }
+            Map<String, Object> ruleMap = new LinkedHashMap<>();
+            for (Map.Entry<?, ?> entry : rawMap.entrySet()) {
+                ruleMap.put(String.valueOf(entry.getKey()), entry.getValue());
+            }
+            rules.add(DeclarativeDenyRule.fromContractMap(ruleMap));
+        }
+        return Collections.unmodifiableList(rules);
     }
 
     private static RateLimitPolicy optionalRateLimit(Map<String, Object> payload) {

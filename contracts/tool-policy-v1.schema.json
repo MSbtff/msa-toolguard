@@ -36,6 +36,61 @@
       "type": "string",
       "pattern": "^[A-Z]{1,4}$"
     },
+    "denyRules": {
+      "type": "array",
+      "items": {
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type", "keys"],
+            "properties": {
+              "type": { "const": "FORBID_KEYS" },
+              "keys": {
+                "type": "array",
+                "items": { "type": "string", "minLength": 1 },
+                "uniqueItems": true
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type", "keys"],
+            "properties": {
+              "type": { "const": "ALLOWED_KEYS" },
+              "keys": {
+                "type": "array",
+                "items": { "type": "string", "minLength": 1 },
+                "uniqueItems": true
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type", "key", "min", "max"],
+            "properties": {
+              "type": { "const": "INTEGER_RANGE" },
+              "key": { "type": "string", "minLength": 1 },
+              "min": { "type": "integer" },
+              "max": { "type": "integer" }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["type", "key", "pattern", "reason"],
+            "properties": {
+              "type": { "const": "FORBID_VALUE_PATTERN" },
+              "key": { "type": "string", "minLength": 1 },
+              "pattern": { "type": "string", "minLength": 1 },
+              "reason": { "type": "string", "minLength": 1 }
+            }
+          }
+        ]
+      }
+    },
     "requireApproval": {
       "type": "boolean"
     },
