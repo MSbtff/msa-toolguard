@@ -8,19 +8,28 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.github.msbtff.toolguard.core.AccessLevel;
 import io.github.msbtff.toolguard.core.AgentOutput;
+import io.github.msbtff.toolguard.core.CircuitBreakerPolicy;
+import io.github.msbtff.toolguard.core.CircuitBreakerState;
 import io.github.msbtff.toolguard.core.GuardrailException;
 import io.github.msbtff.toolguard.core.OutputVerifier;
+import io.github.msbtff.toolguard.core.RateLimitPolicy;
+import io.github.msbtff.toolguard.core.ToolCircuitBreaker;
 import io.github.msbtff.toolguard.core.ToolExecutionOutcome;
 import io.github.msbtff.toolguard.core.ToolExecutionStatus;
 import io.github.msbtff.toolguard.core.ToolExecutionStore;
 import io.github.msbtff.toolguard.core.ToolPolicy;
+import io.github.msbtff.toolguard.core.ToolRateLimiter;
 import io.github.msbtff.toolguard.core.ToolSession;
 import io.github.msbtff.toolguard.core.UncertainExecutionException;
 import io.github.msbtff.toolguard.core.VerificationResult;
 import io.github.msbtff.toolguard.core.ViolationCode;
 import io.github.msbtff.toolguard.spring.ToolGuardAutoConfiguration;
 import io.github.msbtff.toolguard.spring.ToolSessionFactory;
+import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -31,6 +40,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Tag;
@@ -360,5 +370,251 @@ class RedisToolExecutionStoreIntegrationTest {
             }
             assertEquals(1L, winners);
         }
+    }
+
+    private static final class MutableClock extends Clock {
+        private final AtomicReference<Instant> now;
+
+        MutableClock(Instant start) {
+            this.now = new AtomicReference<>(start);
+        }
+
+        void advance(Duration delta) {
+            now.updateAndGet(t -> t.plus(delta));
+        }
+
+        @Override
+        public ZoneId getZone() {
+            return ZoneOffset.UTC;
+        }
+
+        @Override
+        public Clock withZone(ZoneId zone) {
+            return this;
+        }
+
+        @Override
+        public Instant instant() {
+            return now.get();
+        }
+    }
+
+    @Test
+    void redisRateLimiterSharesSlidingWindowAcrossInstancesAndEnforcesExactLimitUnder16Threads() throws Exception {
+        MutableClock clock = new MutableClock(Instant.parse("2026-12-10T10:00:00Z"));
+        RedisToolRateLimiter rl1 = new RedisToolRateLimiter(redisTemplate, "toolguard:test:rl:", clock);
+        RedisToolRateLimiter rl2 = new RedisToolRateLimiter(redisTemplate, "toolguard:test:rl:", clock);
+        RateLimitPolicy policy = new RateLimitPolicy(2, Duration.ofSeconds(10));
+
+        ToolRateLimiter.Decision d1 = rl1.tryAcquire("tenant-rl-1", "search", policy);
+        assertTrue(d1.allowed());
+        assertEquals(1, d1.remaining());
+
+        clock.advance(Duration.ofSeconds(3));
+        ToolRateLimiter.Decision d2 = rl2.tryAcquire("tenant-rl-1", "search", policy);
+        assertTrue(d2.allowed());
+        assertEquals(0, d2.remaining());
+
+        clock.advance(Duration.ofSeconds(2));
+        ToolRateLimiter.Decision d3 = rl1.tryAcquire("tenant-rl-1", "search", policy);
+        assertFalse(d3.allowed());
+        assertEquals(Duration.ofSeconds(5), d3.retryAfter());
+
+        assertTrue(rl2.tryAcquire("tenant-rl-2", "search", policy).allowed());
+        assertTrue(rl2.tryAcquire("tenant-rl-1", "other_tool", policy).allowed());
+
+        clock.advance(Duration.ofSeconds(5));
+        ToolRateLimiter.Decision d4 = rl2.tryAcquire("tenant-rl-1", "search", policy);
+        assertTrue(d4.allowed());
+        assertEquals(0, d4.remaining());
+
+        int concurrency = 16;
+        int limit = 5;
+        RateLimitPolicy burstPolicy = new RateLimitPolicy(limit, Duration.ofSeconds(30));
+        CyclicBarrier barrier = new CyclicBarrier(concurrency);
+        try (ExecutorService pool = Executors.newFixedThreadPool(concurrency)) {
+            List<Future<Boolean>> futures = new ArrayList<>();
+            for (int i = 0; i < concurrency; i++) {
+                final RedisToolRateLimiter instance = (i % 2 == 0) ? rl1 : rl2;
+                futures.add(pool.submit(() -> {
+                    barrier.await(10, TimeUnit.SECONDS);
+                    return instance.tryAcquire("tenant-rl-burst", "burst_tool", burstPolicy).allowed();
+                }));
+            }
+            long allowed = 0;
+            for (Future<Boolean> f : futures) {
+                if (f.get(15, TimeUnit.SECONDS)) {
+                    allowed++;
+                }
+            }
+            assertEquals(limit, allowed);
+        }
+    }
+
+    @Test
+    void redisCircuitBreakerCoordinatesStatesSingleHalfOpenProbeAndLeaseRecoveryAcrossInstances() throws Exception {
+        MutableClock clock = new MutableClock(Instant.parse("2026-12-10T10:00:00Z"));
+        RedisToolCircuitBreaker cb1 = new RedisToolCircuitBreaker(
+            redisTemplate,
+            "toolguard:test:cb:",
+            Duration.ofSeconds(2),
+            Duration.ofMinutes(10),
+            clock
+        );
+        RedisToolCircuitBreaker cb2 = new RedisToolCircuitBreaker(
+            redisTemplate,
+            "toolguard:test:cb:",
+            Duration.ofSeconds(2),
+            Duration.ofMinutes(10),
+            clock
+        );
+        CircuitBreakerPolicy cbPolicy = new CircuitBreakerPolicy(2, Duration.ofSeconds(10));
+        ToolPolicy toolPolicy = ToolPolicy.builder("downstream_call")
+            .maxCalls(20)
+            .circuitBreaker(cbPolicy)
+            .build();
+
+        assertEquals(CircuitBreakerState.CLOSED, cb1.stateOf("tenant-cb", "downstream_call"));
+
+        AtomicInteger mode = new AtomicInteger(0);
+        ToolSession pod1 = ToolSession.builder()
+            .scopeKey("tenant-cb")
+            .clock(clock)
+            .circuitBreaker(cb1)
+            .registerTool(toolPolicy, args -> {
+                if (mode.get() == 1) {
+                    return ToolExecutionOutcome.rejected("BAD_REQUEST", "domain rejected", Map.of());
+                }
+                if (mode.get() == 2) {
+                    throw new UncertainExecutionException("socket timeout");
+                }
+                if (mode.get() == 3) {
+                    throw new IllegalStateException("upstream 503");
+                }
+                return ToolExecutionOutcome.completed(Map.of("ok", true));
+            })
+            .build();
+
+        ToolSession pod2 = ToolSession.builder()
+            .scopeKey("tenant-cb")
+            .clock(clock)
+            .circuitBreaker(cb2)
+            .registerTool(toolPolicy, args -> ToolExecutionOutcome.completed(Map.of("fromPod2", true)))
+            .build();
+
+        mode.set(2);
+        assertEquals(ToolExecutionStatus.PENDING, pod1.execute("downstream_call", Map.of()).status());
+        assertEquals(CircuitBreakerState.CLOSED, cb2.stateOf("tenant-cb", "downstream_call"));
+
+        mode.set(1);
+        assertEquals(ToolExecutionStatus.REJECTED, pod1.execute("downstream_call", Map.of()).status());
+        assertEquals(CircuitBreakerState.CLOSED, cb2.stateOf("tenant-cb", "downstream_call"));
+
+        mode.set(2);
+        assertEquals(ToolExecutionStatus.PENDING, pod1.execute("downstream_call", Map.of()).status());
+        mode.set(3);
+        assertThrows(IllegalStateException.class, () -> pod1.execute("downstream_call", Map.of()));
+        assertEquals(CircuitBreakerState.OPEN, cb2.stateOf("tenant-cb", "downstream_call"));
+
+        GuardrailException pod2Blocked = assertThrows(
+            GuardrailException.class,
+            () -> pod2.execute("downstream_call", Map.of())
+        );
+        assertEquals(ViolationCode.CIRCUIT_OPEN, pod2Blocked.violation().code());
+
+        clock.advance(Duration.ofSeconds(10));
+        assertEquals(CircuitBreakerState.HALF_OPEN, cb2.stateOf("tenant-cb", "downstream_call"));
+
+        int concurrency = 16;
+        CyclicBarrier barrier = new CyclicBarrier(concurrency);
+        try (ExecutorService pool = Executors.newFixedThreadPool(concurrency)) {
+            List<Future<ToolCircuitBreaker.Decision>> futures = new ArrayList<>();
+            for (int i = 0; i < concurrency; i++) {
+                final RedisToolCircuitBreaker instance = (i % 2 == 0) ? cb1 : cb2;
+                futures.add(pool.submit(() -> {
+                    barrier.await(10, TimeUnit.SECONDS);
+                    return instance.tryAcquirePermission("tenant-cb", "downstream_call", cbPolicy);
+                }));
+            }
+            long winners = 0;
+            for (Future<ToolCircuitBreaker.Decision> f : futures) {
+                ToolCircuitBreaker.Decision d = f.get(15, TimeUnit.SECONDS);
+                assertEquals(CircuitBreakerState.HALF_OPEN, d.state());
+                if (d.allowed()) {
+                    winners++;
+                }
+            }
+            assertEquals(1L, winners);
+        }
+
+        cb1.releasePermission("tenant-cb", "downstream_call");
+        assertTrue(cb2.tryAcquirePermission("tenant-cb", "downstream_call", cbPolicy).allowed());
+
+        cb2.recordFailure("tenant-cb", "downstream_call", cbPolicy);
+        assertEquals(CircuitBreakerState.OPEN, cb1.stateOf("tenant-cb", "downstream_call"));
+
+        clock.advance(Duration.ofSeconds(10));
+        assertTrue(cb1.tryAcquirePermission("tenant-cb", "downstream_call", cbPolicy).allowed());
+        assertFalse(cb2.tryAcquirePermission("tenant-cb", "downstream_call", cbPolicy).allowed());
+
+        clock.advance(Duration.ofSeconds(2));
+        ToolExecutionOutcome recovered = pod2.execute("downstream_call", Map.of());
+        assertEquals(ToolExecutionStatus.COMPLETED, recovered.status());
+        assertEquals(CircuitBreakerState.CLOSED, cb1.stateOf("tenant-cb", "downstream_call"));
+        assertEquals(CircuitBreakerState.CLOSED, cb2.stateOf("tenant-cb", "downstream_call"));
+    }
+
+    @Test
+    void autoConfiguresRedisResilienceBeansAndSharesLimitsAndCircuitsAcrossSessions() {
+        new ApplicationContextRunner()
+            .withConfiguration(AutoConfigurations.of(ToolGuardAutoConfiguration.class))
+            .withBean(StringRedisTemplate.class, () -> redisTemplate)
+            .withPropertyValues(
+                "toolguard.resilience.type=redis",
+                "toolguard.resilience.redis.rate-limiter-key-prefix=toolguard:auto:rl:",
+                "toolguard.resilience.redis.circuit-breaker-key-prefix=toolguard:auto:cb:",
+                "toolguard.resilience.redis.probe-lease-timeout=10s"
+            )
+            .run(context -> {
+                assertInstanceOf(RedisToolRateLimiter.class, context.getBean(ToolRateLimiter.class));
+                assertInstanceOf(RedisToolCircuitBreaker.class, context.getBean(ToolCircuitBreaker.class));
+
+                ToolSessionFactory factory = context.getBean(ToolSessionFactory.class);
+                ToolPolicy rlPolicy = ToolPolicy.builder("redis_rl_tool")
+                    .maxCalls(5)
+                    .rateLimit(2, Duration.ofMinutes(1))
+                    .build();
+                ToolPolicy cbPolicy = ToolPolicy.builder("redis_cb_tool")
+                    .maxCalls(5)
+                    .circuitBreaker(2, Duration.ofMinutes(1))
+                    .build();
+
+                ToolSession s1 = factory.newSession("auto-res-tenant")
+                    .registerTool(rlPolicy, args -> ToolExecutionOutcome.completed(Map.of("ok", true)))
+                    .registerTool(cbPolicy, args -> {
+                        throw new UncertainExecutionException("upstream down");
+                    })
+                    .build();
+                ToolSession s2 = factory.newSession("auto-res-tenant")
+                    .registerTool(rlPolicy, args -> ToolExecutionOutcome.completed(Map.of("ok", true)))
+                    .registerTool(cbPolicy, args -> ToolExecutionOutcome.completed(Map.of("ok", true)))
+                    .build();
+
+                assertEquals(ToolExecutionStatus.COMPLETED, s1.execute("redis_rl_tool", Map.of()).status());
+                assertEquals(ToolExecutionStatus.COMPLETED, s2.execute("redis_rl_tool", Map.of()).status());
+                GuardrailException rlBlocked = assertThrows(
+                    GuardrailException.class,
+                    () -> s2.execute("redis_rl_tool", Map.of())
+                );
+                assertEquals(ViolationCode.RATE_LIMITED, rlBlocked.violation().code());
+
+                assertEquals(ToolExecutionStatus.PENDING, s1.execute("redis_cb_tool", Map.of()).status());
+                assertEquals(ToolExecutionStatus.PENDING, s1.execute("redis_cb_tool", Map.of()).status());
+                GuardrailException cbBlocked = assertThrows(
+                    GuardrailException.class,
+                    () -> s2.execute("redis_cb_tool", Map.of())
+                );
+                assertEquals(ViolationCode.CIRCUIT_OPEN, cbBlocked.violation().code());
+            });
     }
 }

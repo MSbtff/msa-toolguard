@@ -5,24 +5,38 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import io.github.msbtff.toolguard.core.CanonicalJson;
+import io.github.msbtff.toolguard.core.CircuitBreakerPolicy;
+import io.github.msbtff.toolguard.core.CircuitBreakerState;
 import io.github.msbtff.toolguard.core.GuardrailException;
+import io.github.msbtff.toolguard.core.RateLimitPolicy;
+import io.github.msbtff.toolguard.core.ToolCircuitBreaker;
 import io.github.msbtff.toolguard.core.ToolExecutionOutcome;
 import io.github.msbtff.toolguard.core.ToolExecutionStatus;
+import io.github.msbtff.toolguard.core.ToolRateLimiter;
 import io.github.msbtff.toolguard.core.ViolationCode;
 import io.github.msbtff.toolguard.spring.ToolGuardProperties;
 import java.sql.SQLException;
 import java.sql.SQLTimeoutException;
+import java.time.Clock;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.ValueOperations;
+import org.springframework.data.redis.core.script.RedisScript;
 
 @Tag("unit")
 class StoreSafetyUnitTest {
@@ -158,5 +172,108 @@ class StoreSafetyUnitTest {
         String longIdx = JdbcApprovalGate.indexName("a".repeat(60), "_status_updated");
         assertEquals(63, longIdx.length());
         assertTrue(longIdx.endsWith("_status_updated"));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void resiliencePropertiesAndRedisResilienceKeyHashingAndScriptParsingAreValidated() {
+        ToolGuardProperties props = new ToolGuardProperties();
+        assertEquals(ToolGuardProperties.ResilienceType.IN_MEMORY, props.getResilience().getType());
+        assertEquals(10_000, props.getResilience().getInMemory().getMaxBuckets());
+        assertEquals(10_000, props.getResilience().getInMemory().getMaxCircuits());
+        assertEquals("toolguard:rl:", props.getResilience().getRedis().getRateLimiterKeyPrefix());
+        assertEquals("toolguard:cb:", props.getResilience().getRedis().getCircuitBreakerKeyPrefix());
+        assertEquals(Duration.ofSeconds(30), props.getResilience().getRedis().getProbeLeaseTimeout());
+        assertEquals(Duration.ofHours(24), props.getResilience().getRedis().getCircuitStateTtl());
+
+        ToolGuardProperties.ResilienceProperties custom = new ToolGuardProperties.ResilienceProperties();
+        custom.setType(ToolGuardProperties.ResilienceType.REDIS);
+        ToolGuardProperties.ResilienceInMemoryProperties customInMem = new ToolGuardProperties.ResilienceInMemoryProperties();
+        customInMem.setMaxBuckets(250);
+        customInMem.setMaxCircuits(300);
+        custom.setInMemory(customInMem);
+        ToolGuardProperties.ResilienceRedisProperties customRedis = new ToolGuardProperties.ResilienceRedisProperties();
+        customRedis.setRateLimiterKeyPrefix("tg:rl:");
+        customRedis.setCircuitBreakerKeyPrefix("tg:cb:");
+        customRedis.setProbeLeaseTimeout(Duration.ofSeconds(15));
+        customRedis.setCircuitStateTtl(Duration.ofHours(6));
+        custom.setRedis(customRedis);
+        props.setResilience(custom);
+
+        assertEquals(ToolGuardProperties.ResilienceType.REDIS, props.getResilience().getType());
+        assertEquals(250, props.getResilience().getInMemory().getMaxBuckets());
+        assertEquals(300, props.getResilience().getInMemory().getMaxCircuits());
+        assertEquals("tg:rl:", props.getResilience().getRedis().getRateLimiterKeyPrefix());
+        assertEquals("tg:cb:", props.getResilience().getRedis().getCircuitBreakerKeyPrefix());
+        assertEquals(Duration.ofSeconds(15), props.getResilience().getRedis().getProbeLeaseTimeout());
+        assertEquals(Duration.ofHours(6), props.getResilience().getRedis().getCircuitStateTtl());
+
+        String rlHash1 = RedisToolRateLimiter.compositeKeyHash("a::b", "c");
+        String rlHash2 = RedisToolRateLimiter.compositeKeyHash("a", "b::c");
+        assertNotEquals(rlHash1, rlHash2);
+        assertEquals(64, rlHash1.length());
+        assertEquals(rlHash1, RedisToolCircuitBreaker.compositeKeyHash("a::b", "c"));
+
+        StringRedisTemplate template = mock(StringRedisTemplate.class);
+        Clock fixedClock = Clock.fixed(Instant.parse("2026-12-10T10:00:00Z"), ZoneOffset.UTC);
+
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> new RedisToolCircuitBreaker(template, "tg:cb:", Duration.ZERO, Duration.ofHours(1), fixedClock)
+        );
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> new RedisToolCircuitBreaker(template, "tg:cb:", Duration.ofSeconds(5), Duration.ZERO, fixedClock)
+        );
+
+        RedisToolRateLimiter rl = new RedisToolRateLimiter(template, " ", fixedClock);
+        RateLimitPolicy rlPolicy = new RateLimitPolicy(3, Duration.ofSeconds(10));
+        when(template.execute(any(RedisScript.class), anyList(), any(), any(), any(), any(), any()))
+            .thenReturn(List.of("1", "2", "0"))
+            .thenReturn(List.of("0", "0", "4500"))
+            .thenReturn(null);
+
+        ToolRateLimiter.Decision rlAllowed = rl.tryAcquire("s1", "t1", rlPolicy);
+        assertTrue(rlAllowed.allowed());
+        assertEquals(2, rlAllowed.remaining());
+
+        ToolRateLimiter.Decision rlBlocked = rl.tryAcquire("s1", "t1", rlPolicy);
+        assertFalse(rlBlocked.allowed());
+        assertEquals(Duration.ofMillis(4500), rlBlocked.retryAfter());
+
+        assertThrows(IllegalStateException.class, () -> rl.tryAcquire("s1", "t1", rlPolicy));
+
+        RedisToolCircuitBreaker cb = new RedisToolCircuitBreaker(
+            template,
+            "",
+            Duration.ofSeconds(10),
+            Duration.ofHours(1),
+            fixedClock
+        );
+        CircuitBreakerPolicy cbPolicy = new CircuitBreakerPolicy(2, Duration.ofSeconds(15));
+        when(template.execute(any(RedisScript.class), anyList(), any(), any(), any(), any()))
+            .thenReturn(List.of("1", "HALF_OPEN", "0"))
+            .thenReturn(List.of("0", "OPEN", "9000"))
+            .thenReturn(null);
+
+        ToolCircuitBreaker.Decision cbAllowed = cb.tryAcquirePermission("s1", "t1", cbPolicy);
+        assertTrue(cbAllowed.allowed());
+        assertEquals(CircuitBreakerState.HALF_OPEN, cbAllowed.state());
+
+        ToolCircuitBreaker.Decision cbBlocked = cb.tryAcquirePermission("s1", "t1", cbPolicy);
+        assertFalse(cbBlocked.allowed());
+        assertEquals(CircuitBreakerState.OPEN, cbBlocked.state());
+        assertEquals(Duration.ofMillis(9000), cbBlocked.retryAfter());
+
+        assertThrows(IllegalStateException.class, () -> cb.tryAcquirePermission("s1", "t1", cbPolicy));
+
+        when(template.execute(any(RedisScript.class), anyList(), any()))
+            .thenReturn("HALF_OPEN")
+            .thenReturn(null);
+        assertEquals(CircuitBreakerState.HALF_OPEN, cb.stateOf("s1", "t1"));
+        assertThrows(IllegalStateException.class, () -> cb.stateOf("s1", "t1"));
+
+        cb.recordSuccess("s1", "t1");
+        verify(template).delete(eq(RedisToolCircuitBreaker.DEFAULT_KEY_PREFIX + RedisToolCircuitBreaker.compositeKeyHash("s1", "t1")));
     }
 }
