@@ -13,7 +13,9 @@ import io.github.msbtff.toolguard.core.ToolRateLimiter;
 import io.github.msbtff.toolguard.spring.store.JdbcApprovalGate;
 import io.github.msbtff.toolguard.spring.store.JdbcToolExecutionStore;
 import io.github.msbtff.toolguard.spring.store.RedisApprovalGate;
+import io.github.msbtff.toolguard.spring.store.RedisToolCircuitBreaker;
 import io.github.msbtff.toolguard.spring.store.RedisToolExecutionStore;
+import io.github.msbtff.toolguard.spring.store.RedisToolRateLimiter;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.time.Clock;
 import javax.sql.DataSource;
@@ -48,18 +50,6 @@ public class ToolGuardAutoConfiguration {
     @ConditionalOnMissingBean
     public AuditLogFormatter auditLogFormatter(ToolGuardProperties properties) {
         return new AuditLogFormatter(properties.getAudit().getRedactKeys());
-    }
-
-    @Bean
-    @ConditionalOnMissingBean
-    public ToolRateLimiter toolRateLimiter() {
-        return new InMemoryToolRateLimiter();
-    }
-
-    @Bean
-    @ConditionalOnMissingBean
-    public ToolCircuitBreaker toolCircuitBreaker() {
-        return new InMemoryToolCircuitBreaker();
     }
 
     @Bean
@@ -233,6 +223,64 @@ public class ToolGuardAutoConfiguration {
                 approval.getRedis().getKeyPrefix(),
                 Clock.systemUTC(),
                 approval.getAutoPendingTicketTtl()
+            );
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnProperty(prefix = "toolguard.resilience", name = "type", havingValue = "in-memory", matchIfMissing = true)
+    static class InMemoryResilienceConfiguration {
+        @Bean
+        @ConditionalOnMissingBean(ToolRateLimiter.class)
+        public ToolRateLimiter inMemoryToolRateLimiter(ToolGuardProperties properties) {
+            return new InMemoryToolRateLimiter(
+                properties.getResilience().getInMemory().getMaxBuckets(),
+                Clock.systemUTC()
+            );
+        }
+
+        @Bean
+        @ConditionalOnMissingBean(ToolCircuitBreaker.class)
+        public ToolCircuitBreaker inMemoryToolCircuitBreaker(ToolGuardProperties properties) {
+            return new InMemoryToolCircuitBreaker(
+                properties.getResilience().getInMemory().getMaxCircuits(),
+                Clock.systemUTC()
+            );
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnClass(name = "org.springframework.data.redis.core.StringRedisTemplate")
+    @ConditionalOnProperty(prefix = "toolguard.resilience", name = "type", havingValue = "redis")
+    static class RedisResilienceConfiguration {
+        @Bean
+        @ConditionalOnBean(StringRedisTemplate.class)
+        @ConditionalOnMissingBean(ToolRateLimiter.class)
+        public ToolRateLimiter redisToolRateLimiter(
+            StringRedisTemplate redisTemplate,
+            ToolGuardProperties properties
+        ) {
+            return new RedisToolRateLimiter(
+                redisTemplate,
+                properties.getResilience().getRedis().getRateLimiterKeyPrefix(),
+                Clock.systemUTC()
+            );
+        }
+
+        @Bean
+        @ConditionalOnBean(StringRedisTemplate.class)
+        @ConditionalOnMissingBean(ToolCircuitBreaker.class)
+        public ToolCircuitBreaker redisToolCircuitBreaker(
+            StringRedisTemplate redisTemplate,
+            ToolGuardProperties properties
+        ) {
+            ToolGuardProperties.ResilienceRedisProperties redis = properties.getResilience().getRedis();
+            return new RedisToolCircuitBreaker(
+                redisTemplate,
+                redis.getCircuitBreakerKeyPrefix(),
+                redis.getProbeLeaseTimeout(),
+                redis.getCircuitStateTtl(),
+                Clock.systemUTC()
             );
         }
     }

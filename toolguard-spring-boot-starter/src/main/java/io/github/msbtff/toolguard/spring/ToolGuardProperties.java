@@ -2,6 +2,8 @@ package io.github.msbtff.toolguard.spring;
 
 import io.github.msbtff.toolguard.core.AccessLevel;
 import io.github.msbtff.toolguard.core.AuditLogFormatter;
+import io.github.msbtff.toolguard.core.InMemoryToolCircuitBreaker;
+import io.github.msbtff.toolguard.core.InMemoryToolRateLimiter;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
@@ -15,6 +17,7 @@ public class ToolGuardProperties {
     private Duration defaultSessionTimeout;
     private StoreProperties store = new StoreProperties();
     private ApprovalProperties approval = new ApprovalProperties();
+    private ResilienceProperties resilience = new ResilienceProperties();
     private RetentionProperties retention = new RetentionProperties();
     private AuditProperties audit = new AuditProperties();
 
@@ -64,6 +67,14 @@ public class ToolGuardProperties {
 
     public void setApproval(ApprovalProperties approval) {
         this.approval = approval;
+    }
+
+    public ResilienceProperties getResilience() {
+        return resilience;
+    }
+
+    public void setResilience(ResilienceProperties resilience) {
+        this.resilience = resilience;
     }
 
     public RetentionProperties getRetention() {
@@ -383,6 +394,101 @@ public class ToolGuardProperties {
 
         public void setPurgeInterval(Duration purgeInterval) {
             this.purgeInterval = purgeInterval;
+        }
+    }
+
+    public enum ResilienceType {
+        IN_MEMORY,
+        REDIS
+    }
+
+    public static class ResilienceProperties {
+        private ResilienceType type = ResilienceType.IN_MEMORY;
+        private ResilienceInMemoryProperties inMemory = new ResilienceInMemoryProperties();
+        private ResilienceRedisProperties redis = new ResilienceRedisProperties();
+
+        public ResilienceType getType() {
+            return type;
+        }
+
+        public void setType(ResilienceType type) {
+            this.type = type;
+        }
+
+        public ResilienceInMemoryProperties getInMemory() {
+            return inMemory;
+        }
+
+        public void setInMemory(ResilienceInMemoryProperties inMemory) {
+            this.inMemory = inMemory;
+        }
+
+        public ResilienceRedisProperties getRedis() {
+            return redis;
+        }
+
+        public void setRedis(ResilienceRedisProperties redis) {
+            this.redis = redis;
+        }
+    }
+
+    public static class ResilienceInMemoryProperties {
+        private int maxBuckets = InMemoryToolRateLimiter.DEFAULT_MAX_BUCKETS;
+        private int maxCircuits = InMemoryToolCircuitBreaker.DEFAULT_MAX_CIRCUITS;
+
+        public int getMaxBuckets() {
+            return maxBuckets;
+        }
+
+        public void setMaxBuckets(int maxBuckets) {
+            this.maxBuckets = maxBuckets;
+        }
+
+        public int getMaxCircuits() {
+            return maxCircuits;
+        }
+
+        public void setMaxCircuits(int maxCircuits) {
+            this.maxCircuits = maxCircuits;
+        }
+    }
+
+    public static class ResilienceRedisProperties {
+        private String rateLimiterKeyPrefix = "toolguard:rl:";
+        private String circuitBreakerKeyPrefix = "toolguard:cb:";
+        private Duration probeLeaseTimeout = Duration.ofSeconds(30);
+        private Duration circuitStateTtl = Duration.ofHours(24);
+
+        public String getRateLimiterKeyPrefix() {
+            return rateLimiterKeyPrefix;
+        }
+
+        public void setRateLimiterKeyPrefix(String rateLimiterKeyPrefix) {
+            this.rateLimiterKeyPrefix = rateLimiterKeyPrefix;
+        }
+
+        public String getCircuitBreakerKeyPrefix() {
+            return circuitBreakerKeyPrefix;
+        }
+
+        public void setCircuitBreakerKeyPrefix(String circuitBreakerKeyPrefix) {
+            this.circuitBreakerKeyPrefix = circuitBreakerKeyPrefix;
+        }
+
+        public Duration getProbeLeaseTimeout() {
+            return probeLeaseTimeout;
+        }
+
+        public void setProbeLeaseTimeout(Duration probeLeaseTimeout) {
+            this.probeLeaseTimeout = probeLeaseTimeout;
+        }
+
+        public Duration getCircuitStateTtl() {
+            return circuitStateTtl;
+        }
+
+        public void setCircuitStateTtl(Duration circuitStateTtl) {
+            this.circuitStateTtl = circuitStateTtl;
         }
     }
 }

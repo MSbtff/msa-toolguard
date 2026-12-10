@@ -263,4 +263,55 @@ class ToolGuardAutoConfigurationTest {
             );
         });
     }
+
+    @Test
+    void autoConfiguresInMemoryAndRedisResilienceBeansFromPropertiesAndRespectsCustomBeans() {
+        new ApplicationContextRunner()
+            .withConfiguration(AutoConfigurations.of(ToolGuardAutoConfiguration.class))
+            .withPropertyValues(
+                "toolguard.resilience.type=in-memory",
+                "toolguard.resilience.in-memory.max-buckets=128",
+                "toolguard.resilience.in-memory.max-circuits=64"
+            )
+            .run(context -> {
+                assertEquals(InMemoryToolRateLimiter.class, context.getBean(ToolRateLimiter.class).getClass());
+                assertEquals(InMemoryToolCircuitBreaker.class, context.getBean(ToolCircuitBreaker.class).getClass());
+            });
+
+        org.springframework.data.redis.core.StringRedisTemplate mockRedis =
+            org.mockito.Mockito.mock(org.springframework.data.redis.core.StringRedisTemplate.class);
+        new ApplicationContextRunner()
+            .withConfiguration(AutoConfigurations.of(ToolGuardAutoConfiguration.class))
+            .withBean(org.springframework.data.redis.core.StringRedisTemplate.class, () -> mockRedis)
+            .withPropertyValues(
+                "toolguard.resilience.type=redis",
+                "toolguard.resilience.redis.rate-limiter-key-prefix=tg:auto:rl:",
+                "toolguard.resilience.redis.circuit-breaker-key-prefix=tg:auto:cb:",
+                "toolguard.resilience.redis.probe-lease-timeout=15s",
+                "toolguard.resilience.redis.circuit-state-ttl=6h"
+            )
+            .run(context -> {
+                assertEquals(
+                    io.github.msbtff.toolguard.spring.store.RedisToolRateLimiter.class,
+                    context.getBean(ToolRateLimiter.class).getClass()
+                );
+                assertEquals(
+                    io.github.msbtff.toolguard.spring.store.RedisToolCircuitBreaker.class,
+                    context.getBean(ToolCircuitBreaker.class).getClass()
+                );
+            });
+
+        ToolRateLimiter customLimiter = (scope, tool, policy) -> ToolRateLimiter.Decision.allow(1);
+        ToolCircuitBreaker customBreaker = new InMemoryToolCircuitBreaker();
+        new ApplicationContextRunner()
+            .withConfiguration(AutoConfigurations.of(ToolGuardAutoConfiguration.class))
+            .withBean(org.springframework.data.redis.core.StringRedisTemplate.class, () -> mockRedis)
+            .withBean(ToolRateLimiter.class, () -> customLimiter)
+            .withBean(ToolCircuitBreaker.class, () -> customBreaker)
+            .withPropertyValues("toolguard.resilience.type=redis")
+            .run(context -> {
+                assertEquals(customLimiter, context.getBean(ToolRateLimiter.class));
+                assertEquals(customBreaker, context.getBean(ToolCircuitBreaker.class));
+            });
+    }
 }
