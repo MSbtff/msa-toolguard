@@ -77,6 +77,18 @@ from .resilience import (
     ToolCircuitBreaker,
     ToolRateLimiter,
 )
+from .schema import (
+    ToolMetadata,
+    build_input_schema,
+    build_tool_description,
+    export_tools_json,
+    to_anthropic_tool,
+    to_anthropic_tools,
+    to_mcp_tool,
+    to_mcp_tools,
+    to_openai_tool,
+    to_openai_tools,
+)
 from .session import ToolSession
 from .sqlite_approval import SQLiteApprovalGate
 from .sqlite_store import SQLiteToolExecutionStore
@@ -147,6 +159,7 @@ __all__ = [
     "ToolExecutionOutcome",
     "ToolExecutionStatus",
     "ToolExecutionStore",
+    "ToolMetadata",
     "ToolPolicy",
     "ToolPolicyBundle",
     "ToolRateLimiter",
@@ -162,11 +175,14 @@ __all__ = [
     "ViolationCode",
     "allowed_keys_rule",
     "build_agent_card",
+    "build_input_schema",
     "build_opencode_config",
     "build_scoped_permissions",
+    "build_tool_description",
     "canonical_json",
     "canonical_sha256",
     "declarative_deny_rule_from_dict",
+    "export_tools_json",
     "forbid_keys_rule",
     "forbid_value_pattern_rule",
     "integer_range_rule",
@@ -175,5 +191,11 @@ __all__ = [
     "parse_opencode_jsonl",
     "sanitize_agent_env",
     "session_dispatcher",
+    "to_anthropic_tool",
+    "to_anthropic_tools",
+    "to_mcp_tool",
+    "to_mcp_tools",
+    "to_openai_tool",
+    "to_openai_tools",
     "validate_a2a_token",
 ]

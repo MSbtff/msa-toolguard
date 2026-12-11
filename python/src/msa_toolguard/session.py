@@ -90,6 +90,18 @@ class ToolSession:
         with self._budget_lock:
             return self._total_calls
 
+    @property
+    def registered_policies(self) -> tuple[ToolPolicy, ...]:
+        return tuple(policy for policy, _ in self._tools.values())
+
+    @property
+    def accessible_policies(self) -> tuple[ToolPolicy, ...]:
+        return tuple(
+            policy
+            for policy, _ in self._tools.values()
+            if not (self.max_access_level == AccessLevel.READ_ONLY and policy.access_level == AccessLevel.MUTATING)
+        )
+
     def execute(
         self,
         tool_name: str,

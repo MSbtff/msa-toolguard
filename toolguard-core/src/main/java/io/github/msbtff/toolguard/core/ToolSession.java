@@ -3,8 +3,10 @@ package io.github.msbtff.toolguard.core;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -45,7 +47,7 @@ public final class ToolSession {
         this.maxAccessLevel = builder.maxAccessLevel;
         this.maxTotalCalls = builder.maxTotalCalls;
         this.boundParameters = Collections.unmodifiableMap(new LinkedHashMap<>(builder.boundParameters));
-        this.tools = Map.copyOf(builder.tools);
+        this.tools = Collections.unmodifiableMap(new LinkedHashMap<>(builder.tools));
         this.executionStore = builder.executionStore;
         this.listener = builder.listener;
         this.approvalGate = builder.approvalGate;
@@ -70,6 +72,30 @@ public final class ToolSession {
 
     public int totalCallCount() {
         return totalCalls.get();
+    }
+
+    public AccessLevel maxAccessLevel() {
+        return maxAccessLevel;
+    }
+
+    public List<ToolPolicy> registeredPolicies() {
+        List<ToolPolicy> result = new ArrayList<>(tools.size());
+        for (RegisteredTool registered : tools.values()) {
+            result.add(registered.policy());
+        }
+        return Collections.unmodifiableList(result);
+    }
+
+    public List<ToolPolicy> accessiblePolicies() {
+        List<ToolPolicy> result = new ArrayList<>(tools.size());
+        for (RegisteredTool registered : tools.values()) {
+            ToolPolicy policy = registered.policy();
+            if (maxAccessLevel == AccessLevel.READ_ONLY && policy.accessLevel() == AccessLevel.MUTATING) {
+                continue;
+            }
+            result.add(policy);
+        }
+        return Collections.unmodifiableList(result);
     }
 
     public ToolExecutionOutcome execute(String toolName, Map<String, Object> rawArguments) {

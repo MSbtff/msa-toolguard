@@ -7,10 +7,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import secrets
 from threading import Thread
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from .models import GuardrailError
-from .session import ToolSession
+from .policy import ToolPolicyBundle
+from .schema import ToolMetadata, to_mcp_tools
+from .session import ToolHandler, ToolSession
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
 DEFAULT_MCP_TOKEN_ENV = "TOOLGUARD_MCP_TOKEN"
@@ -136,15 +138,45 @@ class LoopbackMcpServer:
     def for_session(
         cls,
         session: ToolSession,
-        tools: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
         *,
+        metadata: Mapping[str, ToolMetadata] | None = None,
+        include_inaccessible: bool = False,
         server_name: str = "toolguard-mcp-server",
         server_version: str = "1.0.0",
         token_env: str = DEFAULT_MCP_TOKEN_ENV,
     ) -> "LoopbackMcpServer":
+        resolved_tools = (
+            to_mcp_tools(session, metadata=metadata, include_inaccessible=include_inaccessible)
+            if tools is None
+            else tools
+        )
         return cls(
             session_dispatcher(session),
-            tools,
+            resolved_tools,
+            server_name=server_name,
+            server_version=server_version,
+            token_env=token_env,
+        )
+
+    @classmethod
+    def for_bundle(
+        cls,
+        bundle: ToolPolicyBundle,
+        handlers: Mapping[str, ToolHandler],
+        *,
+        metadata: Mapping[str, ToolMetadata] | None = None,
+        include_inaccessible: bool = False,
+        session_kwargs: Mapping[str, Any] | None = None,
+        server_name: str = "toolguard-mcp-server",
+        server_version: str = "1.0.0",
+        token_env: str = DEFAULT_MCP_TOKEN_ENV,
+    ) -> "LoopbackMcpServer":
+        session = bundle.create_session(handlers, **dict(session_kwargs or {}))
+        return cls.for_session(
+            session,
+            metadata=metadata,
+            include_inaccessible=include_inaccessible,
             server_name=server_name,
             server_version=server_version,
             token_env=token_env,
