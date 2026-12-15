@@ -308,4 +308,30 @@ public class ToolGuardAutoConfiguration {
             );
         }
     }
+
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnClass(name = "org.springframework.boot.actuate.endpoint.annotation.Endpoint")
+    static class ActuatorConfiguration {
+        @Bean
+        @ConditionalOnMissingBean(ToolGuardActuatorEndpoint.class)
+        public ToolGuardActuatorEndpoint toolGuardActuatorEndpoint(
+            ToolGuardProperties properties,
+            ToolExecutionStore executionStore,
+            ObjectProvider<ApprovalGate> approvalGate,
+            ToolRateLimiter rateLimiter,
+            ToolCircuitBreaker circuitBreaker,
+            ToolGuardRetentionCleaner retentionCleaner,
+            ObjectProvider<ToolPolicyBundle> policyBundle
+        ) {
+            return new ToolGuardActuatorEndpoint(
+                properties,
+                executionStore,
+                approvalGate.getIfAvailable(() -> ApprovalGate.DENY_ALL),
+                rateLimiter,
+                circuitBreaker,
+                retentionCleaner,
+                policyBundle.getIfAvailable()
+            );
+        }
+    }
 }

@@ -100,12 +100,16 @@ class ToolGuardAutoConfigurationTest {
             .withConfiguration(AutoConfigurations.of(ToolGuardAutoConfiguration.class))
             .withClassLoader(new org.springframework.boot.test.context.FilteredClassLoader(
                 org.springframework.data.redis.core.StringRedisTemplate.class,
-                MeterRegistry.class
+                MeterRegistry.class,
+                org.springframework.boot.actuate.endpoint.annotation.Endpoint.class
             ))
             .run(context -> {
                 assertNotNull(context.getBean(ToolSessionFactory.class));
                 assertNotNull(context.getBean(ToolExecutionStore.class));
                 assertNotNull(context.getBean(AuditLogFormatter.class));
+                org.junit.jupiter.api.Assertions.assertTrue(
+                    context.getBeansOfType(ToolGuardActuatorEndpoint.class).isEmpty()
+                );
             });
     }
 
@@ -364,5 +368,68 @@ class ToolGuardAutoConfigurationTest {
             .withConfiguration(AutoConfigurations.of(ToolGuardAutoConfiguration.class))
             .withPropertyValues("toolguard.policy-bundle-location=file:" + tempDir.resolve("does-not-exist.json"))
             .run(context -> assertNotNull(context.getStartupFailure()));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void autoConfiguresToolGuardActuatorEndpointAndSupportsHitlApprovalWorkflow(@TempDir Path tempDir) throws Exception {
+        Path bundleFile = tempDir.resolve("actuator-policies.json");
+        ToolPolicyBundle source = ToolPolicyBundle.of(
+            "actuator-bundle",
+            new ToolPolicyBundle.SessionDefaults(AccessLevel.MUTATING, 10, Duration.ofSeconds(30)),
+            List.of(
+                ToolPolicy.builder("cancel_order")
+                    .accessLevel(AccessLevel.MUTATING)
+                    .requireApproval(true)
+                    .build()
+            )
+        );
+        source.save(bundleFile);
+
+        new ApplicationContextRunner()
+            .withConfiguration(AutoConfigurations.of(ToolGuardAutoConfiguration.class))
+            .withPropertyValues(
+                "toolguard.approval.type=in-memory",
+                "toolguard.approval.auto-pending-ticket-ttl=10m",
+                "toolguard.policy-bundle-location=" + bundleFile.toUri()
+            )
+            .run(context -> {
+                ToolGuardActuatorEndpoint endpoint = context.getBean(ToolGuardActuatorEndpoint.class);
+                ToolSessionFactory factory = context.getBean(ToolSessionFactory.class);
+                ToolPolicyBundle bundle = context.getBean(ToolPolicyBundle.class);
+
+                ToolSession.Builder builder = factory.newSession("tenant-act");
+                bundle.registerAll(builder, Map.of(
+                    "cancel_order", args -> ToolExecutionOutcome.completed(Map.of("cancelled", args.get("orderId")))
+                ));
+                ToolSession session = builder.build();
+
+                GuardrailException blocked = assertThrows(
+                    GuardrailException.class,
+                    () -> session.execute("cancel_order", Map.of("orderId", "ord-9"), "req-act-1")
+                );
+                assertEquals(ViolationCode.APPROVAL_REQUIRED, blocked.violation().code());
+
+                Map<String, Object> summary = endpoint.summary();
+                Map<String, Object> approvalSummary = (Map<String, Object>) summary.get("approval");
+                assertEquals(1, approvalSummary.get("pendingTicketCount"));
+                Map<String, Object> bundleSummary = (Map<String, Object>) summary.get("policyBundle");
+                assertEquals(source.toCanonicalDigest(), bundleSummary.get("canonicalDigest"));
+
+                List<Map<String, Object>> pending =
+                    (List<Map<String, Object>>) endpoint.section("approvals").get("pendingTickets");
+                assertEquals(1, pending.size());
+                String approvalId = (String) pending.get(0).get("approvalId");
+
+                Map<String, Object> approved = endpoint.manage("approve", approvalId, "ops-actuator", null, 120L);
+                assertEquals("APPROVED", approved.get("status"));
+
+                ToolExecutionOutcome ok = session.execute("cancel_order", Map.of("orderId", "ord-9"), "req-act-1");
+                assertEquals(ToolExecutionStatus.COMPLETED, ok.status());
+                assertEquals("ord-9", ok.facts().get("cancelled"));
+
+                Map<String, Object> purged = endpoint.manage("purge", null, null, null, null);
+                assertEquals(0, purged.get("purgedExecutions"));
+            });
     }
 }

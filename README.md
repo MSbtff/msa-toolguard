@@ -315,10 +315,10 @@ Java `ToolTranscriptRecorder`와 Python `msa_toolguard.ToolTranscriptRecorder` �
 | 모듈 | 역할 | 의존성 |
 |---|---|---|
 | `toolguard-core` | 정책·선언적 `DenyRules`·`ToolPolicyBundle`·`ToolSchemaExporter`·예산·스코프·HITL `ApprovalGate`·`ToolRateLimiter`·`ToolCircuitBreaker`·가상 스레드 타임아웃·근거 원장·시크릿 유출 차단 `OutputVerifier`·`VerifiedAgentRunner`·`AuditLogFormatter`·멱등 실행 코어 | 순수 Java 21 (외부 런타임 의존성 없음) |
-| `toolguard-spring-boot-starter` | Spring Boot 4 AutoConfiguration, `@GuardedTool`, `Jdbc/RedisToolExecutionStore`, `Jdbc/RedisApprovalGate`, `RedisToolRateLimiter`, `RedisToolCircuitBreaker`, `ToolGuardRetentionCleaner`, SLF4J 감사 로그, Micrometer 메트릭 | Spring Boot 4.1+, JDBC/Redis/Micrometer (optional) |
+| `toolguard-spring-boot-starter` | Spring Boot 4 AutoConfiguration, `@GuardedTool`, `Jdbc/RedisToolExecutionStore`, `Jdbc/RedisApprovalGate`, `RedisToolRateLimiter`, `RedisToolCircuitBreaker`, `ToolGuardRetentionCleaner`, 선택적 `/actuator/toolguard` 엔드포인트, SLF4J 감사 로그, Micrometer 메트릭 | Spring Boot 4.1+, JDBC/Redis/Actuator/Micrometer (optional) |
 | `toolguard-test-fixtures` | Record/Replay(VCR) 하네스 및 정책·근거 검증 JUnit 5 단언 유틸 | JUnit 5 |
 | `samples` | 외부 MSA·LLM 없이 단독 실행 가능한 정책 번들·MCP 스키마·시크릿 차단·HITL 티켓·타임아웃·자가수정·감사로그 데모 | `toolguard-core`, `toolguard-test-fixtures` |
-| `python/` | Phase 2 Python MCP/A2A Harness SDK (`msa_toolguard`: 정책 번들·SQLite 스토어/승인 게이트·복원력·시크릿 검증·VCR·스키마 자동 생성·MCP/A2A 루프백 하네스) | 순수 Python 3.10+ 표준 라이브러리 |
+| `python/` | Phase 2 Python MCP/A2A Harness SDK (`msa_toolguard`: 정책 번들·SQLite 스토어/승인 게이트·복원력·시크릿 검증·VCR·스키마 자동 생성·`python -m msa_toolguard` CLI·MCP/A2A 루프백 하네스) | 순수 Python 3.10+ 표준 라이브러리 |
 | `contracts/` | Java와 Python SDK가 공유하는 언어 중립 JSON Schema 계약(`tool-policy-v1`, `tool-policy-bundle-v1`, `evidence-record-v1`, `audit-event-v1`) 및 SHA-256 교차 검증 골든 벡터(`canonical-digest-vectors-v1.json`) | 언어 중립 |
 | `.agents/hooks/` | `toolguard-core` 순수성·시크릿 차단(`PreToolUse`) 및 `contracts/` 계약 검증(`Stop`) 훅 | 순수 Python 3 |
 
