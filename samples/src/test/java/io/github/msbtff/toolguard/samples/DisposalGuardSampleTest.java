@@ -2,6 +2,7 @@ package io.github.msbtff.toolguard.samples;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.github.msbtff.toolguard.core.ToolExecutionStatus;
@@ -14,12 +15,17 @@ import org.junit.jupiter.api.Test;
 class DisposalGuardSampleTest {
 
     @Test
-    void standaloneSampleDemonstratesAutoRepairApprovalGateTimeoutPendingRecoveryAndRedactedAudit() {
+    void standaloneSampleDemonstratesBundleSchemasSecretGuardHitlTicketsTimeoutAndRedactedAudit() {
         DisposalGuardSample.SampleReport report = DisposalGuardSample.runDemo();
 
+        assertEquals(64, report.bundleDigest().length());
+        assertTrue(report.mcpToolsJson().contains("retry_disposal"));
+        assertTrue(report.mcpToolsJson().contains("requestId"));
         assertTrue(report.investigation().verified());
         assertEquals(2, report.investigation().attempts());
         assertEquals(ViolationCode.APPROVAL_REQUIRED, report.approvalBlocked().code());
+        assertNotNull(report.approvedTicketId());
+        assertTrue(report.approvalBlocked().repairHint().contains(report.approvedTicketId()));
         assertEquals(ToolExecutionStatus.PENDING, report.retryPending().status());
         assertTrue(report.retryPending().message().contains("exceeded execution timeout"));
         assertEquals(ToolExecutionStatus.COMPLETED, report.retryCompleted().status());
