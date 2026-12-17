@@ -32,6 +32,8 @@ Java `toolguard-core` 및 `contracts/*.schema.json` · `contracts/canonical-dige
   - `to_mcp_tools`, `to_openai_tools`, `to_anthropic_tools`: `bound_parameters`·`FORBID_KEYS` 제외, `ALLOWED_KEYS`·`INTEGER_RANGE` 반영, `requestId` 필수 주입, MCP `2025-03-26` `annotations` 자동 생성(Java `ToolSchemaExporter`와 바이트 동일)
   - `LoopbackMcpServer.for_session(session)` / `LoopbackMcpServer.for_bundle(bundle, handlers, ...)`: `127.0.0.1` 전용 멀티스레드 JSON-RPC 2.0 MCP 서버(상수시간 Bearer 검증, `Origin` 헤더 차단, `tools/list` 스키마 자동 생성)
   - `LoopbackA2AClient` / `LoopbackA2AServer`: A2A 1.0 Agent Card 검증, `/message:send`, `/tasks/{id}` 폴링, `messageId` 멱등성 및 409/429 제어
+- **Operational & CI CLI (`python -m msa_toolguard` / `toolguard`)**:
+  - `validate <bundle.json> [--json]`, `digest <bundle.json>`, `export-schema <bundle.json> --format mcp|openai|anthropic`, `approvals list|show|approve|reject|revoke|purge --db <sqlite>`
 
 ## 테스트 실행
 
