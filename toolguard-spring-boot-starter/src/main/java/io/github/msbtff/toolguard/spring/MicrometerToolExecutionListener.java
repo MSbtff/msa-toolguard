@@ -18,6 +18,17 @@ public final class MicrometerToolExecutionListener implements ToolExecutionListe
     @Override
     public void onEvent(ToolExecutionEvent event) {
         String tool = event.toolName().isBlank() ? "unknown" : event.toolName();
+        if (event.shadowed()) {
+            if (event.violationCode() != null) {
+                Counter.builder("toolguard.tool.shadow_violations")
+                    .description("Count of shadow-audited policy violations allowed to proceed")
+                    .tag("tool", tool)
+                    .tag("code", event.violationCode().name())
+                    .register(meterRegistry)
+                    .increment();
+            }
+            return;
+        }
         String outcome = event.allowed()
             ? (event.status() == null ? "unknown" : event.status().name().toLowerCase(Locale.ROOT))
             : "blocked";

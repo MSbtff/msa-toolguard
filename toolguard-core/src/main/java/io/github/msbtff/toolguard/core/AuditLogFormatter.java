@@ -131,14 +131,20 @@ public final class AuditLogFormatter {
         StringBuilder sb = new StringBuilder();
         sb.append("## ToolGuard Audit Report (`").append(escapeInline(sessionId)).append("`)\n\n");
 
-        long allowedCount = entries.stream().filter(e -> e.event().allowed()).count();
-        long blockedCount = entries.size() - allowedCount;
-        long replayedCount = entries.stream().filter(e -> e.event().replayed()).count();
+        long shadowedCount = entries.stream().filter(e -> e.event().shadowed()).count();
+        long executionEntries = entries.size() - shadowedCount;
+        long allowedCount = entries.stream().filter(e -> !e.event().shadowed() && e.event().allowed()).count();
+        long blockedCount = executionEntries - allowedCount;
+        long replayedCount = entries.stream().filter(e -> !e.event().shadowed() && e.event().replayed()).count();
 
-        sb.append("- **Total Tool Calls**: ").append(entries.size())
+        sb.append("- **Total Tool Calls**: ").append(executionEntries)
             .append(" (Allowed: ").append(allowedCount)
             .append(", Blocked: ").append(blockedCount)
-            .append(", Replayed: ").append(replayedCount).append(")\n");
+            .append(", Replayed: ").append(replayedCount);
+        if (shadowedCount > 0) {
+            sb.append(", Shadowed: ").append(shadowedCount);
+        }
+        sb.append(")\n");
         sb.append("- **Evidence Records**: ").append(ledger.all().size()).append('\n');
         if (verification != null) {
             sb.append("- **Verification**: ")
@@ -154,9 +160,14 @@ public final class AuditLogFormatter {
             sb.append("|---|---|---|---|---|---|\n");
             for (AuditEntry entry : entries) {
                 ToolExecutionEvent ev = entry.event();
-                String statusOrViolation = ev.allowed()
-                    ? (ev.status() == null ? "-" : ev.status().name())
-                    : (ev.violationCode() == null ? "BLOCKED" : ev.violationCode().name());
+                String statusOrViolation;
+                if (ev.shadowed()) {
+                    statusOrViolation = "SHADOW:" + (ev.violationCode() == null ? "VIOLATION" : ev.violationCode().name());
+                } else if (ev.allowed()) {
+                    statusOrViolation = ev.status() == null ? "-" : ev.status().name();
+                } else {
+                    statusOrViolation = ev.violationCode() == null ? "BLOCKED" : ev.violationCode().name();
+                }
                 sb.append("| ").append(entry.timestamp())
                     .append(" | `").append(escapeCell(ev.toolName())).append("`")
                     .append(" | ").append(ev.allowed() ? "YES" : "NO")
@@ -255,6 +266,7 @@ public final class AuditLogFormatter {
         map.put("violationCode", event.violationCode() == null ? null : event.violationCode().name());
         map.put("status", event.status() == null ? null : event.status().name());
         map.put("replayed", event.replayed());
+        map.put("shadowed", event.shadowed());
         map.put("elapsedMs", elapsedMillis(event));
         return map;
     }

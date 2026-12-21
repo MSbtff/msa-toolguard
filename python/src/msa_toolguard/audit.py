@@ -64,6 +64,7 @@ class AuditLogFormatter:
             "violationCode": event.violation_code.value if event.violation_code else None,
             "status": event.status.value if event.status else None,
             "replayed": event.replayed,
+            "shadowed": bool(event.shadowed),
             "elapsedMs": round(max(0.0, float(event.elapsed_ms)), 3),
         }
 
@@ -113,13 +114,16 @@ class AuditLogFormatter:
         ledger: EvidenceLedger,
         verification: VerificationResult | None = None,
     ) -> str:
-        allowed_count = sum(1 for item in entries if item.event.allowed)
-        blocked_count = len(entries) - allowed_count
-        replayed_count = sum(1 for item in entries if item.event.replayed)
+        shadowed_count = sum(1 for item in entries if item.event.shadowed)
+        execution_entries = len(entries) - shadowed_count
+        allowed_count = sum(1 for item in entries if not item.event.shadowed and item.event.allowed)
+        blocked_count = execution_entries - allowed_count
+        replayed_count = sum(1 for item in entries if not item.event.shadowed and item.event.replayed)
+        summary_suffix = f", Shadowed: {shadowed_count}" if shadowed_count > 0 else ""
         lines = [
             f"## ToolGuard Audit Report (`{self._escape_inline(session_id)}`)",
             "",
-            f"- **Total Tool Calls**: {len(entries)} (Allowed: {allowed_count}, Blocked: {blocked_count}, Replayed: {replayed_count})",
+            f"- **Total Tool Calls**: {execution_entries} (Allowed: {allowed_count}, Blocked: {blocked_count}, Replayed: {replayed_count}{summary_suffix})",
             f"- **Evidence Records**: {len(ledger.all())}",
         ]
         if verification is not None:
@@ -133,11 +137,12 @@ class AuditLogFormatter:
             lines.append("|---|---|---|---|---|---|")
             for item in entries:
                 ev = item.event
-                code = (
-                    ev.status.value
-                    if ev.allowed and ev.status
-                    else ("-" if ev.allowed else (ev.violation_code.value if ev.violation_code else "BLOCKED"))
-                )
+                if ev.shadowed:
+                    code = f"SHADOW:{ev.violation_code.value if ev.violation_code else 'VIOLATION'}"
+                elif ev.allowed:
+                    code = ev.status.value if ev.status else "-"
+                else:
+                    code = ev.violation_code.value if ev.violation_code else "BLOCKED"
                 ts = item.timestamp.isoformat().replace("+00:00", "Z")
                 lines.append(
                     f"| {ts} | `{self._escape_cell(ev.tool_name)}` | {'YES' if ev.allowed else 'NO'} "

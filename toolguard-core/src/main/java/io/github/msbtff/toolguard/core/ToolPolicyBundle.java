@@ -25,12 +25,18 @@ public final class ToolPolicyBundle {
     public static final int BUNDLE_VERSION = 1;
 
     private static final Set<String> TOP_LEVEL_KEYS = Set.of("bundleVersion", "name", "defaults", "policies");
-    private static final Set<String> DEFAULTS_KEYS = Set.of("maxAccessLevel", "maxTotalCalls", "sessionTimeoutMs");
+    private static final Set<String> DEFAULTS_KEYS = Set.of(
+        "maxAccessLevel",
+        "maxTotalCalls",
+        "sessionTimeoutMs",
+        "enforcementMode"
+    );
 
     public record SessionDefaults(
         AccessLevel maxAccessLevel,
         Integer maxTotalCalls,
-        Duration sessionTimeout
+        Duration sessionTimeout,
+        EnforcementMode enforcementMode
     ) {
         public SessionDefaults {
             if (maxTotalCalls != null && maxTotalCalls < 1) {
@@ -41,11 +47,22 @@ public final class ToolPolicyBundle {
             }
         }
 
+        public SessionDefaults(
+            AccessLevel maxAccessLevel,
+            Integer maxTotalCalls,
+            Duration sessionTimeout
+        ) {
+            this(maxAccessLevel, maxTotalCalls, sessionTimeout, null);
+        }
+
         public Map<String, Object> toContractMap() {
             Map<String, Object> map = new LinkedHashMap<>();
             map.put("maxAccessLevel", maxAccessLevel == null ? null : maxAccessLevel.name());
             map.put("maxTotalCalls", maxTotalCalls);
             map.put("sessionTimeoutMs", sessionTimeout == null ? null : sessionTimeout.toMillis());
+            if (enforcementMode != null) {
+                map.put("enforcementMode", enforcementMode.name());
+            }
             return Collections.unmodifiableMap(map);
         }
 
@@ -66,7 +83,15 @@ public final class ToolPolicyBundle {
             }
             Integer maxTotalCalls = optionalPositiveInt(payload, "maxTotalCalls");
             Duration timeout = optionalPositiveDurationMs(payload, "sessionTimeoutMs");
-            return new SessionDefaults(level, maxTotalCalls, timeout);
+            Object rawMode = payload.get("enforcementMode");
+            EnforcementMode mode = null;
+            if (rawMode != null) {
+                if (!(rawMode instanceof String str) || str.isBlank()) {
+                    throw new IllegalArgumentException("Field 'defaults.enforcementMode' must be a string");
+                }
+                mode = EnforcementMode.valueOf(str);
+            }
+            return new SessionDefaults(level, maxTotalCalls, timeout, mode);
         }
     }
 
@@ -156,6 +181,9 @@ public final class ToolPolicyBundle {
         }
         if (defaults.sessionTimeout() != null) {
             builder.sessionTimeout(defaults.sessionTimeout());
+        }
+        if (defaults.enforcementMode() != null) {
+            builder.enforcementMode(defaults.enforcementMode());
         }
     }
 

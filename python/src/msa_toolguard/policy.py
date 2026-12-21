@@ -10,7 +10,7 @@ from typing import Any, Callable, Iterable, Mapping
 
 from .approval import ApprovalPredicate
 from .digest import canonical_json, canonical_sha256
-from .models import AccessLevel
+from .models import AccessLevel, EnforcementMode
 from .resilience import CircuitBreakerPolicy, RateLimitPolicy
 
 TOOL_NAME_RE = re.compile(r"^[a-z][a-z0-9_.-]*$")
@@ -18,7 +18,7 @@ EVIDENCE_PREFIX_RE = re.compile(r"^[A-Z]{1,4}$")
 POLICY_BUNDLE_VERSION = 1
 _MAX_DEPTH = 64
 _BUNDLE_TOP_KEYS = frozenset({"bundleVersion", "name", "defaults", "policies"})
-_DEFAULTS_KEYS = frozenset({"maxAccessLevel", "maxTotalCalls", "sessionTimeoutMs"})
+_DEFAULTS_KEYS = frozenset({"maxAccessLevel", "maxTotalCalls", "sessionTimeoutMs", "enforcementMode"})
 _POLICY_KEYS = frozenset(
     {
         "name",
@@ -443,6 +443,7 @@ class SessionDefaults:
     max_access_level: AccessLevel | None = None
     max_total_calls: int | None = None
     session_timeout_ms: int | None = None
+    enforcement_mode: EnforcementMode | None = None
 
     def __post_init__(self) -> None:
         if self.max_total_calls is not None and (type(self.max_total_calls) is not int or self.max_total_calls < 1):
@@ -451,13 +452,18 @@ class SessionDefaults:
             type(self.session_timeout_ms) is not int or self.session_timeout_ms < 1
         ):
             raise ValueError("defaults.session_timeout_ms must be an integer >= 1")
+        if self.enforcement_mode is not None and not isinstance(self.enforcement_mode, EnforcementMode):
+            raise ValueError("defaults.enforcement_mode must be an EnforcementMode")
 
     def to_contract_dict(self) -> dict[str, Any]:
-        return {
+        result: dict[str, Any] = {
             "maxAccessLevel": None if self.max_access_level is None else self.max_access_level.value,
             "maxTotalCalls": self.max_total_calls,
             "sessionTimeoutMs": self.session_timeout_ms,
         }
+        if self.enforcement_mode is not None:
+            result["enforcementMode"] = self.enforcement_mode.value
+        return result
 
     @classmethod
     def from_contract_dict(cls, payload: dict[str, Any]) -> "SessionDefaults":
@@ -470,10 +476,17 @@ class SessionDefaults:
             if not isinstance(raw_level, str) or not raw_level.strip():
                 raise ValueError("Field 'defaults.maxAccessLevel' must be a string")
             level = AccessLevel(raw_level)
+        raw_mode = payload.get("enforcementMode")
+        mode = None
+        if raw_mode is not None:
+            if not isinstance(raw_mode, str) or not raw_mode.strip():
+                raise ValueError("Field 'defaults.enforcementMode' must be a string")
+            mode = EnforcementMode(raw_mode)
         return cls(
             max_access_level=level,
             max_total_calls=_optional_positive_int(payload, "maxTotalCalls"),
             session_timeout_ms=_optional_positive_int(payload, "sessionTimeoutMs"),
+            enforcement_mode=mode,
         )
 
 
@@ -545,6 +558,8 @@ class ToolPolicyBundle:
                 kwargs["max_total_calls"] = self.defaults.max_total_calls
             if "session_timeout_seconds" not in kwargs and self.defaults.session_timeout_ms is not None:
                 kwargs["session_timeout_seconds"] = self.defaults.session_timeout_ms / 1000.0
+            if "enforcement_mode" not in kwargs and self.defaults.enforcement_mode is not None:
+                kwargs["enforcement_mode"] = self.defaults.enforcement_mode
         session = ToolSession(**kwargs)
         return self.register_all(session, handlers)
 

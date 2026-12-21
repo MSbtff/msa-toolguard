@@ -75,6 +75,7 @@ public final class ToolSessionFactory {
         ToolSession.Builder builder = ToolSession.builder()
             .scopeKey(scopeKey)
             .maxAccessLevel(properties.getDefaultAccessLevel())
+            .enforcementMode(properties.getDefaultEnforcementMode())
             .maxTotalCalls(properties.getDefaultMaxTotalCalls())
             .executionStore(executionStore)
             .approvalGate(approvalGate)

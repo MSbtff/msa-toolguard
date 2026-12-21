@@ -45,6 +45,9 @@
     "replayed": {
       "type": "boolean"
     },
+    "shadowed": {
+      "type": "boolean"
+    },
     "elapsedMs": {
       "type": "number",
       "minimum": 0

@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.github.msbtff.toolguard.core.AccessLevel;
 import io.github.msbtff.toolguard.core.AuditLogFormatter;
+import io.github.msbtff.toolguard.core.EnforcementMode;
 import io.github.msbtff.toolguard.core.GuardrailException;
 import io.github.msbtff.toolguard.core.InMemoryToolExecutionStore;
 import io.github.msbtff.toolguard.core.ToolExecutionEvent;
@@ -175,5 +176,64 @@ class ToolGuardListenersAndFactoryUnitTest {
         } finally {
             java.util.Locale.setDefault(previous);
         }
+    }
+
+    @Test
+    void shadowModePropertiesSessionFactoryMicrometerAndActuatorWorkTogetherWithoutDoubleCountingCalls() {
+        ToolGuardProperties properties = new ToolGuardProperties();
+        properties.setDefaultAccessLevel(AccessLevel.MUTATING);
+        properties.setDefaultEnforcementMode(null);
+        assertEquals(EnforcementMode.ENFORCE, properties.getDefaultEnforcementMode());
+        properties.setDefaultEnforcementMode(EnforcementMode.SHADOW);
+        assertEquals(EnforcementMode.SHADOW, properties.getDefaultEnforcementMode());
+
+        SimpleMeterRegistry meters = new SimpleMeterRegistry();
+        MicrometerToolExecutionListener micrometer = new MicrometerToolExecutionListener(meters);
+        Slf4jAuditToolExecutionListener slf4j = new Slf4jAuditToolExecutionListener(AuditLogFormatter.defaults());
+        InMemoryToolExecutionStore store = new InMemoryToolExecutionStore();
+        ToolSessionFactory factory = new ToolSessionFactory(properties, store, List.of(micrometer, slf4j));
+
+        ToolSession session = factory.newSession("tenant-shadow")
+            .registerTool(
+                ToolPolicy.builder("refund_order")
+                    .accessLevel(AccessLevel.MUTATING)
+                    .requireApproval(true)
+                    .build(),
+                args -> ToolExecutionOutcome.completed(Map.of("ok", true))
+            )
+            .build();
+        assertEquals(EnforcementMode.SHADOW, session.enforcementMode());
+
+        ToolExecutionOutcome outcome = session.execute("refund_order", Map.of("id", 7), "req-sh-1");
+        assertEquals(ToolExecutionStatus.COMPLETED, outcome.status());
+
+        assertEquals(
+            1.0,
+            meters.get("toolguard.tool.shadow_violations")
+                .tag("tool", "refund_order")
+                .tag("code", "APPROVAL_REQUIRED")
+                .counter()
+                .count()
+        );
+        assertEquals(
+            1.0,
+            meters.get("toolguard.tool.calls")
+                .tag("tool", "refund_order")
+                .tag("outcome", "completed")
+                .counter()
+                .count()
+        );
+        assertTrue(meters.find("toolguard.tool.violations").counters().isEmpty());
+
+        ToolGuardActuatorEndpoint endpoint = new ToolGuardActuatorEndpoint(
+            properties,
+            store,
+            io.github.msbtff.toolguard.core.ApprovalGate.DENY_ALL,
+            new io.github.msbtff.toolguard.core.InMemoryToolRateLimiter(),
+            new io.github.msbtff.toolguard.core.InMemoryToolCircuitBreaker(),
+            new ToolGuardRetentionCleaner(store, null, null, null),
+            null
+        );
+        assertEquals("SHADOW", endpoint.summary().get("defaultEnforcementMode"));
     }
 }
