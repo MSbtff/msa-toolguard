@@ -2,6 +2,7 @@ package io.github.msbtff.toolguard.spring;
 
 import io.github.msbtff.toolguard.core.AccessLevel;
 import io.github.msbtff.toolguard.core.AuditLogFormatter;
+import io.github.msbtff.toolguard.core.EnforcementMode;
 import io.github.msbtff.toolguard.core.InMemoryToolCircuitBreaker;
 import io.github.msbtff.toolguard.core.InMemoryToolRateLimiter;
 import java.time.Duration;
@@ -14,6 +15,7 @@ public class ToolGuardProperties {
     private boolean enabled = true;
     private int defaultMaxTotalCalls = 50;
     private AccessLevel defaultAccessLevel = AccessLevel.READ_ONLY;
+    private EnforcementMode defaultEnforcementMode = EnforcementMode.ENFORCE;
     private Duration defaultSessionTimeout;
     private String policyBundleLocation;
     private StoreProperties store = new StoreProperties();
@@ -44,6 +46,14 @@ public class ToolGuardProperties {
 
     public void setDefaultAccessLevel(AccessLevel defaultAccessLevel) {
         this.defaultAccessLevel = defaultAccessLevel;
+    }
+
+    public EnforcementMode getDefaultEnforcementMode() {
+        return defaultEnforcementMode;
+    }
+
+    public void setDefaultEnforcementMode(EnforcementMode defaultEnforcementMode) {
+        this.defaultEnforcementMode = defaultEnforcementMode == null ? EnforcementMode.ENFORCE : defaultEnforcementMode;
     }
 
     public Duration getDefaultSessionTimeout() {

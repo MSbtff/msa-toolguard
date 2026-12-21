@@ -13,6 +13,11 @@ class AccessLevel(str, Enum):
     MUTATING = "MUTATING"
 
 
+class EnforcementMode(str, Enum):
+    ENFORCE = "ENFORCE"
+    SHADOW = "SHADOW"
+
+
 class ToolExecutionStatus(str, Enum):
     PENDING = "PENDING"
     COMPLETED = "COMPLETED"
@@ -32,6 +37,16 @@ class ViolationCode(str, Enum):
     SESSION_TIMEOUT = "SESSION_TIMEOUT"
     RATE_LIMITED = "RATE_LIMITED"
     CIRCUIT_OPEN = "CIRCUIT_OPEN"
+
+    @property
+    def is_shadowable(self) -> bool:
+        return self not in (
+            ViolationCode.UNREGISTERED_TOOL,
+            ViolationCode.ACCESS_DENIED,
+            ViolationCode.SCOPE_VIOLATION,
+            ViolationCode.IDEMPOTENCY_CONFLICT,
+            ViolationCode.SESSION_TIMEOUT,
+        )
 
 
 @dataclass(frozen=True)
@@ -122,6 +137,7 @@ class ToolExecutionEvent:
     status: ToolExecutionStatus | None
     replayed: bool
     elapsed_ms: float
+    shadowed: bool = False
 
 
 @dataclass(frozen=True)

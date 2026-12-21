@@ -13,6 +13,7 @@ from .digest import canonical_sha256
 from .evidence import EvidenceLedger
 from .models import (
     AccessLevel,
+    EnforcementMode,
     GuardrailError,
     GuardrailViolation,
     ToolExecutionEvent,
@@ -41,6 +42,7 @@ class ToolSession:
         session_id: str | None = None,
         scope_key: str = "default",
         max_access_level: AccessLevel = AccessLevel.READ_ONLY,
+        enforcement_mode: EnforcementMode = EnforcementMode.ENFORCE,
         max_total_calls: int = 50,
         bound_parameters: dict[str, Any] | None = None,
         execution_store: ToolExecutionStore | None = None,
@@ -55,9 +57,12 @@ class ToolSession:
             raise ValueError("max_total_calls must be >= 1")
         if session_timeout_seconds is not None and session_timeout_seconds <= 0:
             raise ValueError("session_timeout_seconds must be positive")
+        if not isinstance(enforcement_mode, EnforcementMode):
+            raise ValueError("enforcement_mode must be an EnforcementMode")
         self.session_id = session_id or str(uuid4())
         self.scope_key = scope_key
         self.max_access_level = max_access_level
+        self.enforcement_mode = enforcement_mode
         self.max_total_calls = max_total_calls
         self.bound_parameters: dict[str, Any] = dict(bound_parameters or {})
         self.execution_store: ToolExecutionStore = execution_store or InMemoryToolExecutionStore()
@@ -142,31 +147,39 @@ class ToolSession:
 
             for required in policy.requires:
                 if not self.evidence_ledger.has_completed_tool(required):
-                    raise self._deny(
-                        ViolationCode.PREREQUISITE_NOT_MET,
-                        safe_name,
-                        f"Tool '{safe_name}' requires completed prerequisite tool '{required}'",
-                        f"Invoke '{required}' and verify its completion before calling '{safe_name}'.",
-                    )
+                    if self._is_shadow_mode():
+                        self._emit_shadow_violation(safe_name, ViolationCode.PREREQUISITE_NOT_MET, started)
+                    else:
+                        raise self._deny(
+                            ViolationCode.PREREQUISITE_NOT_MET,
+                            safe_name,
+                            f"Tool '{safe_name}' requires completed prerequisite tool '{required}'",
+                            f"Invoke '{required}' and verify its completion before calling '{safe_name}'.",
+                        )
 
             resolved_args = self._resolve_and_validate_arguments(policy, raw_arguments)
 
             for rule in policy.deny_rules:
                 reason = rule(safe_name, resolved_args)
                 if reason:
-                    raise self._deny(
-                        ViolationCode.POLICY_DENIED,
-                        safe_name,
-                        reason,
-                        "Adjust tool arguments to comply with deterministic policy constraints.",
-                    )
+                    if self._is_shadow_mode():
+                        self._emit_shadow_violation(safe_name, ViolationCode.POLICY_DENIED, started)
+                    else:
+                        raise self._deny(
+                            ViolationCode.POLICY_DENIED,
+                            safe_name,
+                            reason,
+                            "Adjust tool arguments to comply with deterministic policy constraints.",
+                        )
 
-            normalized_request_id = self._normalize_request_id(policy, request_id)
+            normalized_request_id = self._normalize_request_id(policy, request_id, started)
             needs_approval = policy.requires_approval_for(resolved_args)
             payload_digest = canonical_sha256(resolved_args) if (needs_approval or normalized_request_id is not None) else None
 
-            self._check_and_increment_budgets(policy)
+            budget_shadowed = self._check_and_increment_budgets(policy)
             budget_reserved = True
+            if budget_shadowed:
+                self._emit_shadow_violation(safe_name, ViolationCode.CALL_BUDGET_EXCEEDED, started)
 
             if normalized_request_id is not None:
                 assert payload_digest is not None
@@ -179,10 +192,10 @@ class ToolSession:
                 if replayed is not None:
                     outcome = self._sync_replayed_evidence(policy, normalized_request_id, replayed)
                 else:
-                    circuit_acquired = self._acquire_circuit_permission(policy)
-                    self._enforce_rate_limit(policy)
+                    circuit_acquired = self._acquire_circuit_permission(policy, started)
+                    self._enforce_rate_limit(policy, started)
                     if needs_approval:
-                        self._enforce_approval(safe_name, normalized_request_id, payload_digest, resolved_args)
+                        self._enforce_approval(safe_name, normalized_request_id, payload_digest, resolved_args, started)
                     outcome = self.execution_store.execute_idempotent(
                         self.scope_key,
                         safe_name,
@@ -200,11 +213,11 @@ class ToolSession:
                     if outcome.replayed or outcome.evidence_id is None:
                         outcome = self._sync_replayed_evidence(policy, normalized_request_id, outcome)
             else:
-                circuit_acquired = self._acquire_circuit_permission(policy)
-                self._enforce_rate_limit(policy)
+                circuit_acquired = self._acquire_circuit_permission(policy, started)
+                self._enforce_rate_limit(policy, started)
                 if needs_approval:
                     assert payload_digest is not None
-                    self._enforce_approval(safe_name, None, payload_digest, resolved_args)
+                    self._enforce_approval(safe_name, None, payload_digest, resolved_args, started)
                 outcome = self._invoke_and_record(policy, handler, resolved_args, None)
                 was_circuit_acquired = circuit_acquired
                 circuit_acquired = False
@@ -267,11 +280,14 @@ class ToolSession:
                 pass
             raise
 
-    def _enforce_rate_limit(self, policy: ToolPolicy) -> None:
+    def _enforce_rate_limit(self, policy: ToolPolicy, started: float) -> None:
         if policy.rate_limit is None:
             return
         decision = self._rate_limiter.try_acquire(self.scope_key, policy.name, policy.rate_limit)
         if not decision.allowed:
+            if self._is_shadow_mode():
+                self._emit_shadow_violation(policy.name, ViolationCode.RATE_LIMITED, started)
+                return
             raise self._deny(
                 ViolationCode.RATE_LIMITED,
                 policy.name,
@@ -279,11 +295,14 @@ class ToolSession:
                 f"Wait at least {decision.retry_after_ms}ms before retrying '{policy.name}'.",
             )
 
-    def _acquire_circuit_permission(self, policy: ToolPolicy) -> bool:
+    def _acquire_circuit_permission(self, policy: ToolPolicy, started: float) -> bool:
         if policy.circuit_breaker is None:
             return False
         decision = self._circuit_breaker.try_acquire_permission(self.scope_key, policy.name, policy.circuit_breaker)
         if not decision.allowed:
+            if self._is_shadow_mode():
+                self._emit_shadow_violation(policy.name, ViolationCode.CIRCUIT_OPEN, started)
+                return False
             raise self._deny(
                 ViolationCode.CIRCUIT_OPEN,
                 policy.name,
@@ -311,6 +330,7 @@ class ToolSession:
         normalized_request_id: str | None,
         payload_digest: str,
         resolved_args: dict[str, Any],
+        started: float,
     ) -> None:
         decision = self._approval_gate.check(
             ApprovalRequest(
@@ -323,6 +343,9 @@ class ToolSession:
             )
         )
         if not decision.approved:
+            if self._is_shadow_mode():
+                self._emit_shadow_violation(safe_name, ViolationCode.APPROVAL_REQUIRED, started)
+                return
             message = decision.reason or f"Tool '{safe_name}' requires explicit approval"
             hint = (
                 f"Await approval '{decision.approval_id}' for payloadDigest={payload_digest}"
@@ -459,11 +482,14 @@ class ToolSession:
             return False
         return actual == expected
 
-    def _normalize_request_id(self, policy: ToolPolicy, request_id: str | None) -> str | None:
+    def _normalize_request_id(self, policy: ToolPolicy, request_id: str | None, started: float) -> str | None:
         trimmed = request_id.strip() if isinstance(request_id, str) else None
         if trimmed == "":
             trimmed = None
         if policy.require_idempotency_key and trimmed is None:
+            if self._is_shadow_mode():
+                self._emit_shadow_violation(policy.name, ViolationCode.MISSING_IDEMPOTENCY_KEY, started)
+                return None
             raise self._deny(
                 ViolationCode.MISSING_IDEMPOTENCY_KEY,
                 policy.name,
@@ -472,25 +498,51 @@ class ToolSession:
             )
         return trimmed
 
-    def _check_and_increment_budgets(self, policy: ToolPolicy) -> None:
+    def _check_and_increment_budgets(self, policy: ToolPolicy) -> bool:
         with self._budget_lock:
+            shadow_exceeded = False
             if self._total_calls >= self.max_total_calls:
-                raise self._deny(
-                    ViolationCode.CALL_BUDGET_EXCEEDED,
-                    policy.name,
-                    f"Session total tool call budget ({self.max_total_calls}) exceeded",
-                    "Stop calling additional tools and produce a final report with the collected evidence.",
-                )
+                if not self._is_shadow_mode():
+                    raise self._deny(
+                        ViolationCode.CALL_BUDGET_EXCEEDED,
+                        policy.name,
+                        f"Session total tool call budget ({self.max_total_calls}) exceeded",
+                        "Stop calling additional tools and produce a final report with the collected evidence.",
+                    )
+                shadow_exceeded = True
             used = self._tool_calls.get(policy.name, 0)
             if used >= policy.max_calls:
-                raise self._deny(
-                    ViolationCode.CALL_BUDGET_EXCEEDED,
-                    policy.name,
-                    f"Tool '{policy.name}' call budget ({policy.max_calls}) exceeded",
-                    f"Do not invoke '{policy.name}' again in this session.",
-                )
+                if not self._is_shadow_mode():
+                    raise self._deny(
+                        ViolationCode.CALL_BUDGET_EXCEEDED,
+                        policy.name,
+                        f"Tool '{policy.name}' call budget ({policy.max_calls}) exceeded",
+                        f"Do not invoke '{policy.name}' again in this session.",
+                    )
+                shadow_exceeded = True
             self._total_calls += 1
             self._tool_calls[policy.name] = used + 1
+            return shadow_exceeded
+
+    def _is_shadow_mode(self) -> bool:
+        return self.enforcement_mode == EnforcementMode.SHADOW
+
+    def _emit_shadow_violation(self, tool_name: str, code: ViolationCode, started: float) -> None:
+        try:
+            self._emit(
+                ToolExecutionEvent(
+                    session_id=self.session_id,
+                    tool_name=tool_name,
+                    allowed=True,
+                    violation_code=code,
+                    status=None,
+                    replayed=False,
+                    elapsed_ms=round((time.perf_counter() - started) * 1000.0, 3),
+                    shadowed=True,
+                )
+            )
+        except Exception:
+            pass
 
     def _release_budget(self, policy: ToolPolicy) -> None:
         with self._budget_lock:

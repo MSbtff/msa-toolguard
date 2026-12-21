@@ -60,6 +60,7 @@ public class ToolGuardActuatorEndpoint {
         Map<String, Object> root = new LinkedHashMap<>();
         root.put("enabled", properties.isEnabled());
         root.put("defaultAccessLevel", properties.getDefaultAccessLevel().name());
+        root.put("defaultEnforcementMode", properties.getDefaultEnforcementMode().name());
         root.put("defaultMaxTotalCalls", properties.getDefaultMaxTotalCalls());
 
         Map<String, Object> store = new LinkedHashMap<>();

@@ -29,6 +29,7 @@ public final class ToolSession {
     private final String sessionId;
     private final String scopeKey;
     private final AccessLevel maxAccessLevel;
+    private final EnforcementMode enforcementMode;
     private final int maxTotalCalls;
     private final Map<String, Object> boundParameters;
     private final Map<String, RegisteredTool> tools;
@@ -47,6 +48,7 @@ public final class ToolSession {
         this.sessionId = builder.sessionId;
         this.scopeKey = builder.scopeKey;
         this.maxAccessLevel = builder.maxAccessLevel;
+        this.enforcementMode = builder.enforcementMode;
         this.maxTotalCalls = builder.maxTotalCalls;
         this.boundParameters = Collections.unmodifiableMap(new LinkedHashMap<>(builder.boundParameters));
         this.tools = Collections.unmodifiableMap(new LinkedHashMap<>(builder.tools));
@@ -78,6 +80,10 @@ public final class ToolSession {
 
     public AccessLevel maxAccessLevel() {
         return maxAccessLevel;
+    }
+
+    public EnforcementMode enforcementMode() {
+        return enforcementMode;
     }
 
     public List<ToolPolicy> registeredPolicies() {
@@ -133,9 +139,13 @@ public final class ToolSession {
 
             for (String requiredTool : policy.requires()) {
                 if (!evidenceLedger.hasCompletedTool(requiredTool)) {
-                    throw deny(ViolationCode.PREREQUISITE_NOT_MET, safeToolName,
-                        "Tool '" + safeToolName + "' requires completed prerequisite tool '" + requiredTool + "'",
-                        "Invoke '" + requiredTool + "' and verify its completion before calling '" + safeToolName + "'.");
+                    if (isShadowMode()) {
+                        emitShadowViolation(safeToolName, ViolationCode.PREREQUISITE_NOT_MET, startNanos);
+                    } else {
+                        throw deny(ViolationCode.PREREQUISITE_NOT_MET, safeToolName,
+                            "Tool '" + safeToolName + "' requires completed prerequisite tool '" + requiredTool + "'",
+                            "Invoke '" + requiredTool + "' and verify its completion before calling '" + safeToolName + "'.");
+                    }
                 }
             }
 
@@ -144,20 +154,27 @@ public final class ToolSession {
             for (DenyRule denyRule : policy.denyRules()) {
                 Optional<String> reason = denyRule.denyReason(safeToolName, resolvedArgs);
                 if (reason.isPresent()) {
-                    throw deny(ViolationCode.POLICY_DENIED, safeToolName, reason.get(),
-                        "Adjust tool arguments to comply with deterministic policy constraints.");
+                    if (isShadowMode()) {
+                        emitShadowViolation(safeToolName, ViolationCode.POLICY_DENIED, startNanos);
+                    } else {
+                        throw deny(ViolationCode.POLICY_DENIED, safeToolName, reason.get(),
+                            "Adjust tool arguments to comply with deterministic policy constraints.");
+                    }
                 }
             }
 
-            String normalizedRequestId = normalizeRequestId(policy, requestId);
+            String normalizedRequestId = normalizeRequestId(policy, requestId, startNanos);
 
             boolean needsApproval = policy.requiresApprovalFor(resolvedArgs);
             String payloadDigest = (needsApproval || normalizedRequestId != null)
                 ? CanonicalDigest.sha256(resolvedArgs)
                 : null;
 
-            checkAndIncrementBudgets(policy);
+            boolean budgetShadowed = checkAndIncrementBudgets(policy);
             budgetReserved = true;
+            if (budgetShadowed) {
+                emitShadowViolation(safeToolName, ViolationCode.CALL_BUDGET_EXCEEDED, startNanos);
+            }
 
             ToolPolicy activePolicy = policy;
             ToolExecutionOutcome outcome;
@@ -171,10 +188,10 @@ public final class ToolSession {
                 if (replayed.isPresent()) {
                     outcome = syncReplayedEvidence(activePolicy, normalizedRequestId, replayed.get());
                 } else {
-                    circuitAcquired = acquireCircuitPermission(activePolicy);
-                    enforceRateLimit(activePolicy);
+                    circuitAcquired = acquireCircuitPermission(activePolicy, startNanos);
+                    enforceRateLimit(activePolicy, startNanos);
                     if (needsApproval) {
-                        enforceApproval(safeToolName, normalizedRequestId, payloadDigest, resolvedArgs);
+                        enforceApproval(safeToolName, normalizedRequestId, payloadDigest, resolvedArgs, startNanos);
                     }
                     outcome = executionStore.executeIdempotent(
                         scopeKey,
@@ -195,10 +212,10 @@ public final class ToolSession {
                     }
                 }
             } else {
-                circuitAcquired = acquireCircuitPermission(activePolicy);
-                enforceRateLimit(activePolicy);
+                circuitAcquired = acquireCircuitPermission(activePolicy, startNanos);
+                enforceRateLimit(activePolicy, startNanos);
                 if (needsApproval) {
-                    enforceApproval(safeToolName, null, payloadDigest, resolvedArgs);
+                    enforceApproval(safeToolName, null, payloadDigest, resolvedArgs, startNanos);
                 }
                 outcome = invokeAndRecord(activePolicy, registered.handler(), resolvedArgs, null);
                 boolean wasCircuitAcquired = circuitAcquired;
@@ -266,7 +283,7 @@ public final class ToolSession {
         }
     }
 
-    private void enforceRateLimit(ToolPolicy policy) {
+    private void enforceRateLimit(ToolPolicy policy, long startNanos) {
         RateLimitPolicy rateLimit = policy.rateLimit();
         if (rateLimit == null) {
             return;
@@ -276,6 +293,10 @@ public final class ToolSession {
             "rateLimiter returned null Decision"
         );
         if (!decision.allowed()) {
+            if (isShadowMode()) {
+                emitShadowViolation(policy.name(), ViolationCode.RATE_LIMITED, startNanos);
+                return;
+            }
             long retryMs = decision.retryAfter().toMillis();
             throw deny(
                 ViolationCode.RATE_LIMITED,
@@ -287,7 +308,7 @@ public final class ToolSession {
         }
     }
 
-    private boolean acquireCircuitPermission(ToolPolicy policy) {
+    private boolean acquireCircuitPermission(ToolPolicy policy, long startNanos) {
         CircuitBreakerPolicy cbPolicy = policy.circuitBreaker();
         if (cbPolicy == null) {
             return false;
@@ -297,6 +318,10 @@ public final class ToolSession {
             "circuitBreaker returned null Decision"
         );
         if (!decision.allowed()) {
+            if (isShadowMode()) {
+                emitShadowViolation(policy.name(), ViolationCode.CIRCUIT_OPEN, startNanos);
+                return false;
+            }
             long retryMs = decision.retryAfter().toMillis();
             throw deny(
                 ViolationCode.CIRCUIT_OPEN,
@@ -329,7 +354,8 @@ public final class ToolSession {
         String safeToolName,
         String normalizedRequestId,
         String payloadDigest,
-        Map<String, Object> resolvedArgs
+        Map<String, Object> resolvedArgs,
+        long startNanos
     ) {
         ApprovalDecision decision = Objects.requireNonNull(
             approvalGate.check(new ApprovalRequest(
@@ -343,6 +369,10 @@ public final class ToolSession {
             "approvalGate returned null ApprovalDecision"
         );
         if (!decision.approved()) {
+            if (isShadowMode()) {
+                emitShadowViolation(safeToolName, ViolationCode.APPROVAL_REQUIRED, startNanos);
+                return;
+            }
             String message = decision.reason().isBlank()
                 ? "Tool '" + safeToolName + "' requires explicit approval"
                 : decision.reason();
@@ -510,12 +540,16 @@ public final class ToolSession {
         return null;
     }
 
-    private String normalizeRequestId(ToolPolicy policy, String requestId) {
+    private String normalizeRequestId(ToolPolicy policy, String requestId, long startNanos) {
         String trimmed = requestId == null ? null : requestId.trim();
         if (trimmed != null && trimmed.isEmpty()) {
             trimmed = null;
         }
         if (policy.requireIdempotencyKey() && trimmed == null) {
+            if (isShadowMode()) {
+                emitShadowViolation(policy.name(), ViolationCode.MISSING_IDEMPOTENCY_KEY, startNanos);
+                return null;
+            }
             throw deny(ViolationCode.MISSING_IDEMPOTENCY_KEY, policy.name(),
                 "Tool '" + policy.name() + "' requires a non-blank requestId for idempotent execution",
                 "Provide a stable requestId that stays identical across retries of the same operation.");
@@ -523,20 +557,48 @@ public final class ToolSession {
         return trimmed;
     }
 
-    private synchronized void checkAndIncrementBudgets(ToolPolicy policy) {
+    private synchronized boolean checkAndIncrementBudgets(ToolPolicy policy) {
+        boolean shadowExceeded = false;
         if (totalCalls.get() >= maxTotalCalls) {
-            throw deny(ViolationCode.CALL_BUDGET_EXCEEDED, policy.name(),
-                "Session total tool call budget (" + maxTotalCalls + ") exceeded",
-                "Stop calling additional tools and produce a final report with the collected evidence.");
+            if (!isShadowMode()) {
+                throw deny(ViolationCode.CALL_BUDGET_EXCEEDED, policy.name(),
+                    "Session total tool call budget (" + maxTotalCalls + ") exceeded",
+                    "Stop calling additional tools and produce a final report with the collected evidence.");
+            }
+            shadowExceeded = true;
         }
         AtomicInteger perTool = toolCalls.computeIfAbsent(policy.name(), k -> new AtomicInteger(0));
         if (perTool.get() >= policy.maxCalls()) {
-            throw deny(ViolationCode.CALL_BUDGET_EXCEEDED, policy.name(),
-                "Tool '" + policy.name() + "' call budget (" + policy.maxCalls() + ") exceeded",
-                "Do not invoke '" + policy.name() + "' again in this session.");
+            if (!isShadowMode()) {
+                throw deny(ViolationCode.CALL_BUDGET_EXCEEDED, policy.name(),
+                    "Tool '" + policy.name() + "' call budget (" + policy.maxCalls() + ") exceeded",
+                    "Do not invoke '" + policy.name() + "' again in this session.");
+            }
+            shadowExceeded = true;
         }
         totalCalls.incrementAndGet();
         perTool.incrementAndGet();
+        return shadowExceeded;
+    }
+
+    private boolean isShadowMode() {
+        return enforcementMode == EnforcementMode.SHADOW;
+    }
+
+    private void emitShadowViolation(String toolName, ViolationCode code, long startNanos) {
+        try {
+            listener.onEvent(new ToolExecutionEvent(
+                sessionId,
+                toolName,
+                true,
+                code,
+                null,
+                false,
+                Duration.ofNanos(System.nanoTime() - startNanos),
+                true
+            ));
+        } catch (RuntimeException ignored) {
+        }
     }
 
     private synchronized void releaseBudget(ToolPolicy policy) {
@@ -557,6 +619,7 @@ public final class ToolSession {
         private String sessionId = UUID.randomUUID().toString();
         private String scopeKey = "default";
         private AccessLevel maxAccessLevel = AccessLevel.READ_ONLY;
+        private EnforcementMode enforcementMode = EnforcementMode.ENFORCE;
         private int maxTotalCalls = 50;
         private final Map<String, Object> boundParameters = new LinkedHashMap<>();
         private final Map<String, RegisteredTool> tools = new LinkedHashMap<>();
@@ -582,6 +645,11 @@ public final class ToolSession {
 
         public Builder maxAccessLevel(AccessLevel maxAccessLevel) {
             this.maxAccessLevel = Objects.requireNonNull(maxAccessLevel, "maxAccessLevel");
+            return this;
+        }
+
+        public Builder enforcementMode(EnforcementMode enforcementMode) {
+            this.enforcementMode = Objects.requireNonNull(enforcementMode, "enforcementMode");
             return this;
         }
 
