@@ -1,5 +1,7 @@
 package io.github.msbtff.toolguard.core;
 
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -181,12 +183,12 @@ public final class ToolSession {
                         payloadDigest,
                         () -> invokeAndRecord(activePolicy, registered.handler(), resolvedArgs, normalizedRequestId)
                     );
+                    boolean wasCircuitAcquired = circuitAcquired;
+                    circuitAcquired = false;
                     if (outcome.replayed()) {
-                        releaseCircuitIfAcquired(activePolicy, circuitAcquired);
-                        circuitAcquired = false;
+                        releaseCircuitIfAcquired(activePolicy, wasCircuitAcquired);
                     } else {
-                        recordCircuitOutcome(activePolicy, circuitAcquired, outcome);
-                        circuitAcquired = false;
+                        recordCircuitOutcome(activePolicy, wasCircuitAcquired, outcome);
                     }
                     if (outcome.replayed() || outcome.evidenceId() == null) {
                         outcome = syncReplayedEvidence(activePolicy, normalizedRequestId, outcome);
@@ -199,8 +201,9 @@ public final class ToolSession {
                     enforceApproval(safeToolName, null, payloadDigest, resolvedArgs);
                 }
                 outcome = invokeAndRecord(activePolicy, registered.handler(), resolvedArgs, null);
-                recordCircuitOutcome(activePolicy, circuitAcquired, outcome);
+                boolean wasCircuitAcquired = circuitAcquired;
                 circuitAcquired = false;
+                recordCircuitOutcome(activePolicy, wasCircuitAcquired, outcome);
             }
 
             listener.onEvent(new ToolExecutionEvent(
@@ -214,25 +217,37 @@ public final class ToolSession {
             ));
             return outcome;
         } catch (GuardrailException blocked) {
-            if (circuitAcquired && policy != null) {
-                circuitBreaker.releasePermission(scopeKey, safeToolName);
-            }
             if (budgetReserved && policy != null) {
                 releaseBudget(policy);
             }
-            listener.onEvent(new ToolExecutionEvent(
-                sessionId,
-                safeToolName,
-                false,
-                blocked.violation().code(),
-                null,
-                false,
-                Duration.ofNanos(System.nanoTime() - startNanos)
-            ));
+            if (circuitAcquired && policy != null) {
+                try {
+                    circuitBreaker.releasePermission(scopeKey, safeToolName);
+                } catch (RuntimeException releaseError) {
+                    blocked.addSuppressed(releaseError);
+                }
+            }
+            try {
+                listener.onEvent(new ToolExecutionEvent(
+                    sessionId,
+                    safeToolName,
+                    false,
+                    blocked.violation().code(),
+                    null,
+                    false,
+                    Duration.ofNanos(System.nanoTime() - startNanos)
+                ));
+            } catch (RuntimeException listenerError) {
+                blocked.addSuppressed(listenerError);
+            }
             throw blocked;
         } catch (RuntimeException | Error unexpected) {
             if (circuitAcquired && policy != null && policy.circuitBreaker() != null) {
-                circuitBreaker.recordFailure(scopeKey, safeToolName, policy.circuitBreaker());
+                try {
+                    circuitBreaker.recordFailure(scopeKey, safeToolName, policy.circuitBreaker());
+                } catch (RuntimeException breakerError) {
+                    unexpected.addSuppressed(breakerError);
+                }
             }
             try {
                 listener.onEvent(new ToolExecutionEvent(
@@ -474,17 +489,25 @@ public final class ToolSession {
         if (Objects.equals(actual, expected)) {
             return true;
         }
-        if (isIntegralNumber(actual) && isIntegralNumber(expected)) {
-            return ((Number) actual).longValue() == ((Number) expected).longValue();
-        }
-        return false;
+        BigInteger actualInt = toExactBigInteger(actual);
+        BigInteger expectedInt = toExactBigInteger(expected);
+        return actualInt != null && expectedInt != null && actualInt.equals(expectedInt);
     }
 
-    private static boolean isIntegralNumber(Object value) {
-        return value instanceof Byte
-            || value instanceof Short
-            || value instanceof Integer
-            || value instanceof Long;
+    private static BigInteger toExactBigInteger(Object value) {
+        if (value instanceof Byte || value instanceof Short || value instanceof Integer || value instanceof Long) {
+            return BigInteger.valueOf(((Number) value).longValue());
+        }
+        if (value instanceof BigInteger bigInteger) {
+            return bigInteger;
+        }
+        if (value instanceof BigDecimal bigDecimal) {
+            BigDecimal stripped = bigDecimal.stripTrailingZeros();
+            if (stripped.scale() <= 0) {
+                return stripped.toBigIntegerExact();
+            }
+        }
+        return null;
     }
 
     private String normalizeRequestId(ToolPolicy policy, String requestId) {

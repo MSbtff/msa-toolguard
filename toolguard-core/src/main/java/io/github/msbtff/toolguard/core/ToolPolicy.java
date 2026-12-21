@@ -28,6 +28,22 @@ public record ToolPolicy(
 ) {
     private static final Pattern TOOL_NAME_PATTERN = Pattern.compile("^[a-z][a-z0-9_.-]*$");
     private static final Pattern EVIDENCE_PREFIX_PATTERN = Pattern.compile("^[A-Z]{1,4}$");
+    private static final Set<String> CONTRACT_KEYS = Set.of(
+        "name",
+        "accessLevel",
+        "maxCalls",
+        "requires",
+        "boundParameters",
+        "requireIdempotencyKey",
+        "evidencePrefix",
+        "denyRules",
+        "requireApproval",
+        "executionTimeoutMs",
+        "rateLimitMaxCalls",
+        "rateLimitWindowMs",
+        "circuitBreakerFailureThreshold",
+        "circuitBreakerOpenDurationMs"
+    );
 
     public ToolPolicy {
         if (name == null || !TOOL_NAME_PATTERN.matcher(name).matches()) {
@@ -169,14 +185,18 @@ public record ToolPolicy(
      */
     public static ToolPolicy fromContractMap(Map<String, Object> payload) {
         Objects.requireNonNull(payload, "payload");
+        for (String key : payload.keySet()) {
+            if (!CONTRACT_KEYS.contains(key)) {
+                throw new IllegalArgumentException("Unexpected field '" + key + "' in tool policy");
+            }
+        }
         String name = requireString(payload, "name");
         AccessLevel level = AccessLevel.valueOf(requireString(payload, "accessLevel"));
         int maxCalls = requirePositiveInt(payload, "maxCalls");
         Set<String> requires = optionalStringSet(payload, "requires");
         Set<String> boundParameters = optionalStringSet(payload, "boundParameters");
         boolean requireIdempotencyKey = optionalBoolean(payload, "requireIdempotencyKey", level == AccessLevel.MUTATING);
-        Object rawPrefix = payload.get("evidencePrefix");
-        String prefix = rawPrefix == null ? "E" : String.valueOf(rawPrefix);
+        String prefix = optionalEvidencePrefix(payload);
         List<DenyRule> denyRules = optionalDenyRules(payload);
         boolean requireApproval = optionalBoolean(payload, "requireApproval", false);
         Duration executionTimeout = optionalPositiveDurationMs(payload, "executionTimeoutMs");
@@ -268,6 +288,17 @@ public record ToolPolicy(
             ordered.add(item);
         }
         return Collections.unmodifiableSet(ordered);
+    }
+
+    private static String optionalEvidencePrefix(Map<String, Object> payload) {
+        Object rawPrefix = payload.get("evidencePrefix");
+        if (rawPrefix == null) {
+            return "E";
+        }
+        if (!(rawPrefix instanceof String str) || str.isBlank()) {
+            throw new IllegalArgumentException("Field 'evidencePrefix' must be a non-blank string");
+        }
+        return str;
     }
 
     private static String requireString(Map<String, Object> payload, String key) {

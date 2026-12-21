@@ -190,13 +190,13 @@ class ToolSession:
                         payload_digest,
                         lambda: self._invoke_and_record(policy, handler, resolved_args, normalized_request_id),
                     )
+                    was_circuit_acquired = circuit_acquired
+                    circuit_acquired = False
                     if outcome.replayed:
-                        if circuit_acquired:
+                        if was_circuit_acquired:
                             self._release_circuit_permission(safe_name)
-                            circuit_acquired = False
                     else:
-                        self._record_circuit_outcome(policy, circuit_acquired, outcome)
-                        circuit_acquired = False
+                        self._record_circuit_outcome(policy, was_circuit_acquired, outcome)
                     if outcome.replayed or outcome.evidence_id is None:
                         outcome = self._sync_replayed_evidence(policy, normalized_request_id, outcome)
             else:
@@ -206,8 +206,9 @@ class ToolSession:
                     assert payload_digest is not None
                     self._enforce_approval(safe_name, None, payload_digest, resolved_args)
                 outcome = self._invoke_and_record(policy, handler, resolved_args, None)
-                self._record_circuit_outcome(policy, circuit_acquired, outcome)
+                was_circuit_acquired = circuit_acquired
                 circuit_acquired = False
+                self._record_circuit_outcome(policy, was_circuit_acquired, outcome)
 
             self._emit(
                 ToolExecutionEvent(
@@ -222,25 +223,34 @@ class ToolSession:
             )
             return outcome
         except GuardrailError as blocked:
-            if circuit_acquired and policy is not None:
-                self._release_circuit_permission(safe_name)
             if budget_reserved and policy is not None:
                 self._release_budget(policy)
-            self._emit(
-                ToolExecutionEvent(
-                    session_id=self.session_id,
-                    tool_name=safe_name,
-                    allowed=False,
-                    violation_code=blocked.violation.code,
-                    status=None,
-                    replayed=False,
-                    elapsed_ms=round((time.perf_counter() - started) * 1000.0, 3),
+            if circuit_acquired and policy is not None:
+                try:
+                    self._release_circuit_permission(safe_name)
+                except Exception:
+                    pass
+            try:
+                self._emit(
+                    ToolExecutionEvent(
+                        session_id=self.session_id,
+                        tool_name=safe_name,
+                        allowed=False,
+                        violation_code=blocked.violation.code,
+                        status=None,
+                        replayed=False,
+                        elapsed_ms=round((time.perf_counter() - started) * 1000.0, 3),
+                    )
                 )
-            )
+            except Exception:
+                pass
             raise
         except Exception:
             if circuit_acquired and policy is not None and policy.circuit_breaker is not None:
-                self._circuit_breaker.record_failure(self.scope_key, safe_name, policy.circuit_breaker)
+                try:
+                    self._circuit_breaker.record_failure(self.scope_key, safe_name, policy.circuit_breaker)
+                except Exception:
+                    pass
             try:
                 self._emit(
                     ToolExecutionEvent(

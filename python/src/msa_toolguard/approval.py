@@ -30,14 +30,27 @@ _DEFAULT_REDACTED_KEYS: frozenset[str] = frozenset(
 )
 
 
-def _redact_value(value: Any) -> Any:
+_MAX_DEPTH = 64
+
+
+def _redact_value(value: Any, _depth: int = 0) -> Any:
+    if value is None:
+        return None
+    if _depth >= _MAX_DEPTH:
+        return "[REDACTED]"
     if isinstance(value, dict):
         return {
-            str(k): "[REDACTED]" if str(k).strip().lower() in _DEFAULT_REDACTED_KEYS else _redact_value(v)
+            str(k): "[REDACTED]" if str(k).strip().lower() in _DEFAULT_REDACTED_KEYS else _redact_value(v, _depth + 1)
             for k, v in value.items()
         }
     if isinstance(value, (list, tuple)):
-        return [_redact_value(item) for item in value]
+        return [_redact_value(item, _depth + 1) for item in value]
+    return value
+
+
+def _require_non_blank(value: str, name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must not be blank")
     return value
 
 
@@ -199,6 +212,7 @@ class InMemoryApprovalGate:
         approver: str,
         ttl_seconds: float,
     ) -> str:
+        _require_non_blank(approver, "approver")
         if ttl_seconds <= 0:
             raise ValueError("ttl_seconds must be positive")
         now = self._clock()
@@ -226,33 +240,42 @@ class InMemoryApprovalGate:
             raise ValueError("ticket_ttl_seconds must be positive")
         now = self._clock()
         with self._lock:
-            for existing in self._grants.values():
-                if (
-                    self._matches(existing, request)
-                    and existing.status == ApprovalTicketStatus.PENDING
-                    and now <= existing.expires_at
-                ):
-                    return existing.to_ticket(now)
-            approval_id = f"apr-{uuid4()}"
-            redacted = _redact_value(dict(request.arguments))
-            grant = _Grant(
-                approval_id=approval_id,
-                scope_key=request.scope_key,
-                tool_name=request.tool_name,
-                payload_digest=request.payload_digest,
-                status=ApprovalTicketStatus.PENDING,
-                approver=None,
-                reason=None,
-                created_at=now,
-                updated_at=now,
-                expires_at=now + timedelta(seconds=ticket_ttl_seconds),
-                arguments=redacted if isinstance(redacted, dict) else {},
-            )
-            self._grants[approval_id] = grant
-            self._enforce_capacity_locked(approval_id, now)
-            return grant.to_ticket(now)
+            return self._request_approval_locked(request, ticket_ttl_seconds, now)
+
+    def _request_approval_locked(
+        self,
+        request: ApprovalRequest,
+        ticket_ttl_seconds: float,
+        now: datetime,
+    ) -> ApprovalTicket:
+        for existing in self._grants.values():
+            if (
+                self._matches(existing, request)
+                and existing.status == ApprovalTicketStatus.PENDING
+                and now <= existing.expires_at
+            ):
+                return existing.to_ticket(now)
+        approval_id = f"apr-{uuid4()}"
+        redacted = _redact_value(dict(request.arguments))
+        grant = _Grant(
+            approval_id=approval_id,
+            scope_key=request.scope_key,
+            tool_name=request.tool_name,
+            payload_digest=request.payload_digest,
+            status=ApprovalTicketStatus.PENDING,
+            approver=None,
+            reason=None,
+            created_at=now,
+            updated_at=now,
+            expires_at=now + timedelta(seconds=ticket_ttl_seconds),
+            arguments=redacted if isinstance(redacted, dict) else {},
+        )
+        self._grants[approval_id] = grant
+        self._enforce_capacity_locked(approval_id, now)
+        return grant.to_ticket(now)
 
     def approve_ticket(self, approval_id: str, approver: str, grant_ttl_seconds: float) -> ApprovalTicket:
+        _require_non_blank(approver, "approver")
         if grant_ttl_seconds <= 0:
             raise ValueError("grant_ttl_seconds must be positive")
         now = self._clock()
@@ -272,6 +295,7 @@ class InMemoryApprovalGate:
             return grant.to_ticket(now)
 
     def reject_ticket(self, approval_id: str, approver: str, reason: str = "") -> ApprovalTicket:
+        _require_non_blank(approver, "approver")
         now = self._clock()
         with self._lock:
             grant = self._grants.get(approval_id)
@@ -376,12 +400,12 @@ class InMemoryApprovalGate:
                         grant.approval_id,
                         f"Approval pending for tool '{request.tool_name}' (ticket {grant.approval_id})",
                     )
-        if self._auto_pending_ttl is not None:
-            created = self.request_approval(request, self._auto_pending_ttl)
-            return ApprovalDecision.pending_approval(
-                created.approval_id,
-                f"Approval pending for tool '{request.tool_name}' (ticket {created.approval_id})",
-            )
+            if self._auto_pending_ttl is not None:
+                created = self._request_approval_locked(request, self._auto_pending_ttl, now)
+                return ApprovalDecision.pending_approval(
+                    created.approval_id,
+                    f"Approval pending for tool '{request.tool_name}' (ticket {created.approval_id})",
+                )
         return ApprovalDecision.deny(
             f"No valid approval grant for tool '{request.tool_name}' "
             f"in scope '{request.scope_key}' with payload digest {request.payload_digest}"

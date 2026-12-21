@@ -250,7 +250,7 @@ class _A2ARequestHandler(BaseHTTPRequestHandler):
         self.reply(status, {"error": error})
 
     def authorized(self) -> bool:
-        if self.headers.get("Origin") or not hmac.compare_digest(
+        if self.headers.get("Origin") is not None or not hmac.compare_digest(
             self.headers.get("Authorization", "").encode("utf-8"),
             self.server.authorization,
         ):

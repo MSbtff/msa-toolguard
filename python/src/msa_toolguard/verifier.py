@@ -68,7 +68,10 @@ def _find_pattern_in_value(value: Any, pattern: re.Pattern[str], path: str, dept
         return path if pattern.search(value) else None
     if isinstance(value, dict):
         for key, nested_val in value.items():
-            matched = _find_pattern_in_value(nested_val, pattern, f"{path}.{key}", depth + 1)
+            key_str = str(key)
+            if key is not None and pattern.search(key_str):
+                return f"{path}.<key>"
+            matched = _find_pattern_in_value(nested_val, pattern, f"{path}.{key_str}", depth + 1)
             if matched is not None:
                 return matched
         return None

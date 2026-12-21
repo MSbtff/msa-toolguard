@@ -18,6 +18,7 @@ from .approval import (
     ApprovalTicket,
     ApprovalTicketStatus,
     _redact_value,
+    _require_non_blank,
 )
 from .digest import canonical_sha256
 
@@ -190,6 +191,7 @@ class SQLiteApprovalGate:
         approver: str,
         ttl_seconds: float,
     ) -> str:
+        _require_non_blank(approver, "approver")
         if ttl_seconds <= 0:
             raise ValueError("ttl_seconds must be positive")
         approval_id = f"apr-{uuid4()}"
@@ -292,6 +294,7 @@ class SQLiteApprovalGate:
         return self._run(op)
 
     def approve_ticket(self, approval_id: str, approver: str, grant_ttl_seconds: float) -> ApprovalTicket:
+        _require_non_blank(approver, "approver")
         if grant_ttl_seconds <= 0:
             raise ValueError("grant_ttl_seconds must be positive")
         now_ms = self._clock_ms()
@@ -334,6 +337,7 @@ class SQLiteApprovalGate:
         return self._run(op)
 
     def reject_ticket(self, approval_id: str, approver: str, reason: str = "") -> ApprovalTicket:
+        _require_non_blank(approver, "approver")
         now_ms = self._clock_ms()
 
         def op(conn: sqlite3.Connection) -> ApprovalTicket:
@@ -536,13 +540,45 @@ class SQLiteApprovalGate:
                         now_ms,
                     ),
                 ).fetchone()
-                conn.execute("ROLLBACK")
                 if pending_row is not None:
+                    conn.execute("ROLLBACK")
                     return ApprovalDecision.pending_approval(
                         pending_row[0],
                         f"Approval pending for tool '{request.tool_name}' (ticket {pending_row[0]})",
                     )
-                return None
+                if self._auto_pending_ttl is not None:
+                    approval_id = f"apr-{uuid4()}"
+                    expires_at_ms = now_ms + int(round(self._auto_pending_ttl * 1000))
+                    redacted = _redact_value(dict(request.arguments))
+                    redacted_dict = redacted if isinstance(redacted, dict) else {}
+                    args_json = json.dumps(redacted_dict, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+                    conn.execute(
+                        f"INSERT INTO {self._table_name} "
+                        f"(approval_id, scope_key, tool_name, payload_digest, status, approver, reason, "
+                        f"arguments_json, consumed_request_id, created_at_ms, updated_at_ms, expires_at_ms) "
+                        f"VALUES (?, ?, ?, ?, ?, NULL, NULL, ?, NULL, ?, ?, ?)",
+                        (
+                            approval_id,
+                            request.scope_key,
+                            request.tool_name,
+                            request.payload_digest,
+                            ApprovalTicketStatus.PENDING.value,
+                            args_json,
+                            now_ms,
+                            now_ms,
+                            expires_at_ms,
+                        ),
+                    )
+                    conn.execute("COMMIT")
+                    return ApprovalDecision.pending_approval(
+                        approval_id,
+                        f"Approval pending for tool '{request.tool_name}' (ticket {approval_id})",
+                    )
+                conn.execute("ROLLBACK")
+                return ApprovalDecision.deny(
+                    f"No valid approval grant for tool '{request.tool_name}' "
+                    f"in scope '{request.scope_key}' with payload digest {request.payload_digest}"
+                )
             except sqlite3.OperationalError as err:
                 self._rollback_quietly(conn)
                 if _is_lock_timeout(err):
@@ -554,19 +590,7 @@ class SQLiteApprovalGate:
                 self._rollback_quietly(conn)
                 raise
 
-        decision = self._run(op)
-        if decision is not None:
-            return decision
-        if self._auto_pending_ttl is not None:
-            created = self.request_approval(request, self._auto_pending_ttl)
-            return ApprovalDecision.pending_approval(
-                created.approval_id,
-                f"Approval pending for tool '{request.tool_name}' (ticket {created.approval_id})",
-            )
-        return ApprovalDecision.deny(
-            f"No valid approval grant for tool '{request.tool_name}' "
-            f"in scope '{request.scope_key}' with payload digest {request.payload_digest}"
-        )
+        return self._run(op)
 
     def _select_ticket_row(self, conn: sqlite3.Connection, approval_id: str) -> tuple[Any, ...] | None:
         return conn.execute(

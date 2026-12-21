@@ -370,6 +370,40 @@ class RedisToolExecutionStoreIntegrationTest {
             }
             assertEquals(1L, winners);
         }
+
+        Map<String, Object> pendingArgs = Map.of("amount", 777L);
+        String pendingDigest = io.github.msbtff.toolguard.core.CanonicalDigest.sha256(pendingArgs);
+        CyclicBarrier pendingBarrier = new CyclicBarrier(concurrency);
+        try (ExecutorService pool = Executors.newFixedThreadPool(concurrency)) {
+            List<Future<String>> ticketIds = new ArrayList<>();
+            for (int i = 0; i < concurrency; i++) {
+                final String reqId = "req-r-pend-" + i;
+                ticketIds.add(pool.submit(() -> {
+                    pendingBarrier.await(10, TimeUnit.SECONDS);
+                    return gate.requestApproval(
+                        new io.github.msbtff.toolguard.core.ApprovalRequest(
+                            "s-" + reqId, "acct-r-pend-race", "refund_redis", reqId, pendingDigest, pendingArgs
+                        ),
+                        Duration.ofMinutes(5)
+                    ).approvalId();
+                }));
+            }
+            java.util.Set<String> uniqueIds = new java.util.HashSet<>();
+            for (Future<String> f : ticketIds) {
+                uniqueIds.add(f.get(15, TimeUnit.SECONDS));
+            }
+            assertEquals(1, uniqueIds.size());
+            assertEquals(1, gate.listPending("acct-r-pend-race").size());
+        }
+
+        String ttlDigest = io.github.msbtff.toolguard.core.CanonicalDigest.sha256(Map.of("amount", 888L));
+        gate.grantByDigest("acct-r-ttl", "refund_redis", ttlDigest, "ops-long", Duration.ofHours(2));
+        String targetKey = "toolguard:test:apr:target:"
+            + RedisApprovalGate.compositeTargetHash("acct-r-ttl", "refund_redis", ttlDigest);
+        Long ttlBefore = redisTemplate.getExpire(targetKey, TimeUnit.SECONDS);
+        gate.grantByDigest("acct-r-ttl", "refund_redis", ttlDigest, "ops-short", Duration.ofSeconds(30));
+        Long ttlAfter = redisTemplate.getExpire(targetKey, TimeUnit.SECONDS);
+        assertTrue(ttlBefore != null && ttlAfter != null && ttlAfter >= ttlBefore - 5);
     }
 
     private static final class MutableClock extends Clock {

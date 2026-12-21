@@ -12,6 +12,9 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import io.github.msbtff.toolguard.core.ApprovalRequest;
+import io.github.msbtff.toolguard.core.ApprovalTicket;
+import io.github.msbtff.toolguard.core.ApprovalTicketStatus;
 import io.github.msbtff.toolguard.core.CanonicalJson;
 import io.github.msbtff.toolguard.core.CircuitBreakerPolicy;
 import io.github.msbtff.toolguard.core.CircuitBreakerState;
@@ -278,5 +281,58 @@ class StoreSafetyUnitTest {
 
         cb.recordSuccess("s1", "t1");
         verify(template).delete(eq(RedisToolCircuitBreaker.DEFAULT_KEY_PREFIX + RedisToolCircuitBreaker.compositeKeyHash("s1", "t1")));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void redisApprovalGateValidatesApproverHandlesAtomicRequestScriptAndFailsOnInvalidCheckOutput() {
+        StringRedisTemplate template = mock(StringRedisTemplate.class);
+        Clock fixedClock = Clock.fixed(Instant.parse("2026-12-10T10:00:00Z"), ZoneOffset.UTC);
+        RedisApprovalGate gate = new RedisApprovalGate(template, "tg:apr:", fixedClock, Duration.ofMinutes(5));
+
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> gate.grantByDigest("s1", "refund", "d1", "   ", Duration.ofMinutes(1))
+        );
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> gate.approveTicket("apr-1", "", Duration.ofMinutes(1))
+        );
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> gate.rejectTicket("apr-1", " ", "no")
+        );
+
+        long nowMs = fixedClock.millis();
+        String existingDoc = CanonicalJson.stringify(Map.ofEntries(
+            Map.entry("approvalId", "apr-existing"),
+            Map.entry("scopeKey", "s1"),
+            Map.entry("toolName", "refund"),
+            Map.entry("payloadDigest", "d1"),
+            Map.entry("status", "PENDING"),
+            Map.entry("argumentsJson", "{}"),
+            Map.entry("createdAtMs", nowMs),
+            Map.entry("updatedAtMs", nowMs),
+            Map.entry("expiresAtMs", nowMs + 60_000L)
+        ));
+        when(template.execute(any(RedisScript.class), anyList(), any(), any(), any(), any(), any(), any()))
+            .thenReturn("EXISTING:" + existingDoc)
+            .thenReturn("CREATED:" + existingDoc)
+            .thenReturn(null)
+            .thenReturn("BAD");
+
+        ApprovalRequest req = new ApprovalRequest("sess", "s1", "refund", "req-1", "d1", Map.of("amount", 10L));
+        ApprovalTicket existing = gate.requestApproval(req, Duration.ofMinutes(1));
+        assertEquals("apr-existing", existing.approvalId());
+        assertEquals(ApprovalTicketStatus.PENDING, existing.status());
+
+        ApprovalTicket created = gate.requestApproval(req, Duration.ofMinutes(1));
+        assertEquals("apr-existing", created.approvalId());
+
+        assertThrows(IllegalStateException.class, () -> gate.requestApproval(req, Duration.ofMinutes(1)));
+        assertThrows(IllegalStateException.class, () -> gate.requestApproval(req, Duration.ofMinutes(1)));
+
+        when(template.execute(any(RedisScript.class), anyList(), any(), any(), any())).thenReturn(null);
+        assertThrows(IllegalStateException.class, () -> gate.check(req));
     }
 }

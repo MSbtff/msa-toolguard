@@ -126,7 +126,7 @@ public final class InMemoryApprovalGate implements ManageableApprovalGate {
         Objects.requireNonNull(scopeKey, "scopeKey");
         Objects.requireNonNull(toolName, "toolName");
         Objects.requireNonNull(payloadDigest, "payloadDigest");
-        Objects.requireNonNull(approver, "approver");
+        requireNonBlank(approver, "approver");
         requirePositive(ttl, "ttl");
         Instant now = clock.instant();
         String approvalId = "apr-" + UUID.randomUUID();
@@ -183,7 +183,7 @@ public final class InMemoryApprovalGate implements ManageableApprovalGate {
     @Override
     public synchronized ApprovalTicket approveTicket(String approvalId, String approver, Duration grantTtl) {
         Objects.requireNonNull(approvalId, "approvalId");
-        Objects.requireNonNull(approver, "approver");
+        requireNonBlank(approver, "approver");
         requirePositive(grantTtl, "grantTtl");
         Instant now = clock.instant();
         Grant grant = grantsById.get(approvalId);
@@ -206,7 +206,7 @@ public final class InMemoryApprovalGate implements ManageableApprovalGate {
     @Override
     public synchronized ApprovalTicket rejectTicket(String approvalId, String approver, String reason) {
         Objects.requireNonNull(approvalId, "approvalId");
-        Objects.requireNonNull(approver, "approver");
+        requireNonBlank(approver, "approver");
         Instant now = clock.instant();
         Grant grant = grantsById.get(approvalId);
         if (grant == null) {
@@ -385,6 +385,14 @@ public final class InMemoryApprovalGate implements ManageableApprovalGate {
         }
         Object redacted = AuditLogFormatter.defaults().redactValue(arguments);
         return redacted instanceof Map<?, ?> map ? (Map<String, Object>) map : Map.of();
+    }
+
+    private static String requireNonBlank(String value, String name) {
+        Objects.requireNonNull(value, name);
+        if (value.isBlank()) {
+            throw new IllegalArgumentException(name + " must not be blank");
+        }
+        return value;
     }
 
     private static void requirePositive(Duration duration, String name) {

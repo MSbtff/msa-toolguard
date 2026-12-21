@@ -19,6 +19,24 @@ POLICY_BUNDLE_VERSION = 1
 _MAX_DEPTH = 64
 _BUNDLE_TOP_KEYS = frozenset({"bundleVersion", "name", "defaults", "policies"})
 _DEFAULTS_KEYS = frozenset({"maxAccessLevel", "maxTotalCalls", "sessionTimeoutMs"})
+_POLICY_KEYS = frozenset(
+    {
+        "name",
+        "accessLevel",
+        "maxCalls",
+        "requires",
+        "boundParameters",
+        "requireIdempotencyKey",
+        "evidencePrefix",
+        "denyRules",
+        "requireApproval",
+        "executionTimeoutMs",
+        "rateLimitMaxCalls",
+        "rateLimitWindowMs",
+        "circuitBreakerFailureThreshold",
+        "circuitBreakerOpenDurationMs",
+    }
+)
 
 DenyRule = Callable[[str, dict[str, Any]], str | None]
 
@@ -365,6 +383,7 @@ class ToolPolicy:
     def from_contract_dict(cls, payload: dict[str, Any]) -> "ToolPolicy":
         if not isinstance(payload, dict):
             raise ValueError("Policy contract payload must be a dict")
+        _reject_unexpected_keys(payload, _POLICY_KEYS, "tool policy")
         raw_name = payload.get("name")
         if not isinstance(raw_name, str) or not raw_name.strip():
             raise ValueError("Missing or invalid string field 'name'")
