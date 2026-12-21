@@ -23,6 +23,7 @@ public class ToolGuardProperties {
     private ResilienceProperties resilience = new ResilienceProperties();
     private RetentionProperties retention = new RetentionProperties();
     private AuditProperties audit = new AuditProperties();
+    private TracingProperties tracing = new TracingProperties();
 
     public boolean isEnabled() {
         return enabled;
@@ -110,6 +111,14 @@ public class ToolGuardProperties {
 
     public void setAudit(AuditProperties audit) {
         this.audit = audit;
+    }
+
+    public TracingProperties getTracing() {
+        return tracing;
+    }
+
+    public void setTracing(TracingProperties tracing) {
+        this.tracing = tracing;
     }
 
     public enum StoreType {
@@ -250,6 +259,8 @@ public class ToolGuardProperties {
     public static class AuditProperties {
         private boolean enabled = true;
         private List<String> redactKeys = new ArrayList<>(AuditLogFormatter.DEFAULT_REDACTED_KEYS);
+        private String jsonlFilePath;
+        private boolean jsonlFlushOnWrite = true;
 
         public boolean isEnabled() {
             return enabled;
@@ -265,6 +276,45 @@ public class ToolGuardProperties {
 
         public void setRedactKeys(List<String> redactKeys) {
             this.redactKeys = redactKeys;
+        }
+
+        public String getJsonlFilePath() {
+            return jsonlFilePath;
+        }
+
+        public void setJsonlFilePath(String jsonlFilePath) {
+            this.jsonlFilePath = jsonlFilePath;
+        }
+
+        public boolean isJsonlFlushOnWrite() {
+            return jsonlFlushOnWrite;
+        }
+
+        public void setJsonlFlushOnWrite(boolean jsonlFlushOnWrite) {
+            this.jsonlFlushOnWrite = jsonlFlushOnWrite;
+        }
+    }
+
+    public static class TracingProperties {
+        private boolean enabled = true;
+        private String instrumentationName = "io.github.msbtff.toolguard";
+
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
+        }
+
+        public String getInstrumentationName() {
+            return instrumentationName;
+        }
+
+        public void setInstrumentationName(String instrumentationName) {
+            this.instrumentationName = (instrumentationName == null || instrumentationName.isBlank())
+                ? "io.github.msbtff.toolguard"
+                : instrumentationName;
         }
     }
 

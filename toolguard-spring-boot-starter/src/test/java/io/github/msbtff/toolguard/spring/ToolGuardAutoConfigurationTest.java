@@ -12,6 +12,7 @@ import io.github.msbtff.toolguard.core.InMemoryApprovalGate;
 import io.github.msbtff.toolguard.core.InMemoryToolCircuitBreaker;
 import io.github.msbtff.toolguard.core.InMemoryToolExecutionStore;
 import io.github.msbtff.toolguard.core.InMemoryToolRateLimiter;
+import io.github.msbtff.toolguard.core.JsonlFileAuditSink;
 import io.github.msbtff.toolguard.core.ToolCircuitBreaker;
 import io.github.msbtff.toolguard.core.ToolExecutionOutcome;
 import io.github.msbtff.toolguard.core.ToolExecutionStatus;
@@ -101,6 +102,7 @@ class ToolGuardAutoConfigurationTest {
             .withClassLoader(new org.springframework.boot.test.context.FilteredClassLoader(
                 org.springframework.data.redis.core.StringRedisTemplate.class,
                 MeterRegistry.class,
+                io.opentelemetry.api.OpenTelemetry.class,
                 org.springframework.boot.actuate.endpoint.annotation.Endpoint.class
             ))
             .run(context -> {
@@ -109,6 +111,9 @@ class ToolGuardAutoConfigurationTest {
                 assertNotNull(context.getBean(AuditLogFormatter.class));
                 org.junit.jupiter.api.Assertions.assertTrue(
                     context.getBeansOfType(ToolGuardActuatorEndpoint.class).isEmpty()
+                );
+                org.junit.jupiter.api.Assertions.assertTrue(
+                    context.getBeansOfType(OpenTelemetryToolExecutionListener.class).isEmpty()
                 );
             });
     }
@@ -431,5 +436,59 @@ class ToolGuardAutoConfigurationTest {
                 Map<String, Object> purged = endpoint.manage("purge", null, null, null, null);
                 assertEquals(0, purged.get("purgedExecutions"));
             });
+    }
+
+    @Test
+    void autoConfiguresOpenTelemetryListenerAndJsonlFileAuditSink(@TempDir Path tempDir) throws Exception {
+        Path auditFile = tempDir.resolve("spring-audit/events.jsonl");
+        io.opentelemetry.sdk.testing.exporter.InMemorySpanExporter exporter =
+            io.opentelemetry.sdk.testing.exporter.InMemorySpanExporter.create();
+        io.opentelemetry.sdk.trace.SdkTracerProvider tracerProvider =
+            io.opentelemetry.sdk.trace.SdkTracerProvider.builder()
+                .addSpanProcessor(io.opentelemetry.sdk.trace.export.SimpleSpanProcessor.create(exporter))
+                .build();
+        io.opentelemetry.api.OpenTelemetry otel = io.opentelemetry.sdk.OpenTelemetrySdk.builder()
+            .setTracerProvider(tracerProvider)
+            .build();
+
+        try {
+            new ApplicationContextRunner()
+                .withConfiguration(AutoConfigurations.of(ToolGuardAutoConfiguration.class))
+                .withBean(io.opentelemetry.api.OpenTelemetry.class, () -> otel)
+                .withPropertyValues(
+                    "toolguard.audit.jsonl-file-path=" + auditFile,
+                    "toolguard.audit.jsonl-flush-on-write=true",
+                    "toolguard.tracing.instrumentation-name=custom.toolguard.test"
+                )
+                .run(context -> {
+                    assertNotNull(context.getBean(OpenTelemetryToolExecutionListener.class));
+                    assertNotNull(context.getBean(JsonlFileAuditSink.class));
+
+                    ToolSessionFactory factory = context.getBean(ToolSessionFactory.class);
+                    ToolSession session = factory.newSession("tenant-otel")
+                        .registerTool(
+                            ToolPolicy.builder("read_metrics").maxCalls(2).build(),
+                            args -> ToolExecutionOutcome.completed(Map.of("ok", true))
+                        )
+                        .build();
+                    assertEquals(ToolExecutionStatus.COMPLETED, session.execute("read_metrics", Map.of()).status());
+                    assertEquals(1, exporter.getFinishedSpanItems().size());
+                    assertEquals("toolguard.tool.read_metrics", exporter.getFinishedSpanItems().get(0).getName());
+                });
+
+            List<String> lines = java.nio.file.Files.readAllLines(auditFile);
+            assertEquals(1, lines.size());
+            assertEquals("read_metrics", io.github.msbtff.toolguard.core.CanonicalJson.parseObject(lines.get(0)).get("toolName"));
+
+            new ApplicationContextRunner()
+                .withConfiguration(AutoConfigurations.of(ToolGuardAutoConfiguration.class))
+                .withBean(io.opentelemetry.api.OpenTelemetry.class, io.opentelemetry.api.OpenTelemetry::noop)
+                .withPropertyValues("toolguard.tracing.enabled=false")
+                .run(context -> org.junit.jupiter.api.Assertions.assertTrue(
+                    context.getBeansOfType(OpenTelemetryToolExecutionListener.class).isEmpty()
+                ));
+        } finally {
+            tracerProvider.close();
+        }
     }
 }

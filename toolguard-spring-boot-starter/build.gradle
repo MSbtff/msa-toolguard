@@ -3,6 +3,7 @@ dependencies {
     api platform('org.springframework.boot:spring-boot-dependencies:4.1.0')
     api 'org.springframework.boot:spring-boot-autoconfigure'
     compileOnly 'io.micrometer:micrometer-core'
+    compileOnly 'io.opentelemetry:opentelemetry-api'
     compileOnly 'org.slf4j:slf4j-api'
     compileOnly 'org.springframework.boot:spring-boot-actuator'
     compileOnly 'org.springframework.data:spring-data-redis'
@@ -16,6 +17,8 @@ dependencies {
     testImplementation 'org.testcontainers:testcontainers-mariadb'
     testImplementation 'org.testcontainers:testcontainers-junit-jupiter'
     testImplementation 'io.micrometer:micrometer-core'
+    testImplementation 'io.opentelemetry:opentelemetry-api'
+    testImplementation 'io.opentelemetry:opentelemetry-sdk-testing'
     testRuntimeOnly 'org.postgresql:postgresql'
     testRuntimeOnly 'org.mariadb.jdbc:mariadb-java-client'
     testRuntimeOnly 'com.h2database:h2'
