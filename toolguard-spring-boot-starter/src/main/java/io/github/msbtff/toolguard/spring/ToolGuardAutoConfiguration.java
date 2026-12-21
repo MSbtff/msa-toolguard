@@ -6,6 +6,7 @@ import io.github.msbtff.toolguard.core.InMemoryApprovalGate;
 import io.github.msbtff.toolguard.core.InMemoryToolCircuitBreaker;
 import io.github.msbtff.toolguard.core.InMemoryToolExecutionStore;
 import io.github.msbtff.toolguard.core.InMemoryToolRateLimiter;
+import io.github.msbtff.toolguard.core.JsonlFileAuditSink;
 import io.github.msbtff.toolguard.core.ToolCircuitBreaker;
 import io.github.msbtff.toolguard.core.ToolExecutionListener;
 import io.github.msbtff.toolguard.core.ToolExecutionStore;
@@ -18,9 +19,11 @@ import io.github.msbtff.toolguard.spring.store.RedisToolCircuitBreaker;
 import io.github.msbtff.toolguard.spring.store.RedisToolExecutionStore;
 import io.github.msbtff.toolguard.spring.store.RedisToolRateLimiter;
 import io.micrometer.core.instrument.MeterRegistry;
+import io.opentelemetry.api.OpenTelemetry;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.time.Clock;
 import javax.sql.DataSource;
 import org.springframework.beans.factory.ObjectProvider;
@@ -46,7 +49,9 @@ import org.springframework.data.redis.core.StringRedisTemplate;
     "org.springframework.boot.micrometer.metrics.autoconfigure.export.simple.SimpleMetricsExportAutoConfiguration",
     "org.springframework.boot.micrometer.metrics.autoconfigure.export.prometheus.PrometheusMetricsExportAutoConfiguration",
     "org.springframework.boot.actuate.autoconfigure.metrics.MetricsAutoConfiguration",
-    "org.springframework.boot.actuate.autoconfigure.metrics.CompositeMeterRegistryAutoConfiguration"
+    "org.springframework.boot.actuate.autoconfigure.metrics.CompositeMeterRegistryAutoConfiguration",
+    "org.springframework.boot.actuate.autoconfigure.tracing.OpenTelemetryTracingAutoConfiguration",
+    "org.springframework.boot.opentelemetry.autoconfigure.OpenTelemetryAutoConfiguration"
 })
 @EnableConfigurationProperties(ToolGuardProperties.class)
 @ConditionalOnProperty(prefix = "toolguard", name = "enabled", havingValue = "true", matchIfMissing = true)
@@ -191,6 +196,38 @@ public class ToolGuardAutoConfiguration {
         @ConditionalOnMissingBean(MicrometerToolExecutionListener.class)
         public MicrometerToolExecutionListener micrometerToolExecutionListener(MeterRegistry meterRegistry) {
             return new MicrometerToolExecutionListener(meterRegistry);
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnProperty(prefix = "toolguard.audit", name = "jsonl-file-path")
+    static class JsonlAuditFileConfiguration {
+        @Bean(destroyMethod = "close")
+        @ConditionalOnMissingBean(JsonlFileAuditSink.class)
+        public JsonlFileAuditSink jsonlFileAuditSink(ToolGuardProperties properties, AuditLogFormatter formatter) {
+            ToolGuardProperties.AuditProperties audit = properties.getAudit();
+            String path = audit.getJsonlFilePath();
+            if (path == null || path.isBlank()) {
+                throw new IllegalStateException("toolguard.audit.jsonl-file-path must not be blank");
+            }
+            return new JsonlFileAuditSink(Path.of(path), formatter, Clock.systemUTC(), audit.isJsonlFlushOnWrite());
+        }
+    }
+
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnClass(name = "io.opentelemetry.api.OpenTelemetry")
+    @ConditionalOnProperty(prefix = "toolguard.tracing", name = "enabled", havingValue = "true", matchIfMissing = true)
+    static class OpenTelemetryConfiguration {
+        @Bean
+        @ConditionalOnBean(OpenTelemetry.class)
+        @ConditionalOnMissingBean(OpenTelemetryToolExecutionListener.class)
+        public OpenTelemetryToolExecutionListener openTelemetryToolExecutionListener(
+            OpenTelemetry openTelemetry,
+            ToolGuardProperties properties
+        ) {
+            return new OpenTelemetryToolExecutionListener(
+                openTelemetry.getTracer(properties.getTracing().getInstrumentationName())
+            );
         }
     }
 

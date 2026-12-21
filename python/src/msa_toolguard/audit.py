@@ -5,8 +5,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
+from pathlib import Path
 from threading import Lock
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, TextIO
 
 from .evidence import EvidenceLedger
 from .models import EvidenceRecord, ToolExecutionEvent, VerificationResult
@@ -211,3 +212,62 @@ class AuditTrailListener:
 
     def to_json_lines(self) -> list[str]:
         return [self.formatter.format_event_json(e.event, e.timestamp) for e in self.entries()]
+
+
+class JsonlFileAuditSink:
+    """Thread-safe, append-only JSONL file sink usable as a ToolExecutionListener or string line sink."""
+
+    def __init__(
+        self,
+        file_path: str | Path,
+        *,
+        formatter: AuditLogFormatter | None = None,
+        clock: Callable[[], datetime] | None = None,
+        flush_on_write: bool = True,
+    ) -> None:
+        self.file_path = Path(file_path)
+        self.formatter = formatter or AuditLogFormatter()
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
+        self._flush_on_write = bool(flush_on_write)
+        self._lock = Lock()
+        self._closed = False
+        self.file_path.parent.mkdir(parents=True, exist_ok=True)
+        self._stream: TextIO = self.file_path.open("a", encoding="utf-8")
+
+    def __call__(self, item: ToolExecutionEvent | str) -> None:
+        if isinstance(item, ToolExecutionEvent):
+            self.write_line(self.formatter.format_event_json(item, self._clock()))
+        elif isinstance(item, str):
+            self.write_line(item)
+        else:
+            raise TypeError(f"Expected ToolExecutionEvent or str, got {type(item).__name__}")
+
+    def write_evidence(self, record: EvidenceRecord) -> None:
+        self.write_line(self.formatter.format_evidence_json(record))
+
+    def write_line(self, json_line: str) -> None:
+        single_line = json_line.replace("\r", " ").replace("\n", " ")
+        with self._lock:
+            if self._closed:
+                raise RuntimeError(f"JsonlFileAuditSink is closed: {self.file_path}")
+            self._stream.write(single_line + "\n")
+            if self._flush_on_write:
+                self._stream.flush()
+
+    def flush(self) -> None:
+        with self._lock:
+            if not self._closed:
+                self._stream.flush()
+
+    def close(self) -> None:
+        with self._lock:
+            if not self._closed:
+                self._closed = True
+                self._stream.flush()
+                self._stream.close()
+
+    def __enter__(self) -> "JsonlFileAuditSink":
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        self.close()

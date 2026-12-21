@@ -25,7 +25,7 @@ from .approval import (
     ApprovalTicketStatus,
     InMemoryApprovalGate,
 )
-from .audit import DEFAULT_REDACTED_KEYS, AuditEntry, AuditLogFormatter, AuditTrailListener
+from .audit import DEFAULT_REDACTED_KEYS, AuditEntry, AuditLogFormatter, AuditTrailListener, JsonlFileAuditSink
 from .digest import canonical_json, canonical_sha256
 from .evidence import EvidenceLedger
 from .mcp import DEFAULT_MCP_TOKEN_ENV, MCP_PROTOCOL_VERSION, LoopbackMcpServer, session_dispatcher
@@ -146,6 +146,7 @@ __all__ = [
     "InMemoryToolExecutionStore",
     "InMemoryToolRateLimiter",
     "IntegerRangeRule",
+    "JsonlFileAuditSink",
     "LoopbackA2AClient",
     "LoopbackA2AServer",
     "LoopbackMcpServer",
