@@ -16,6 +16,7 @@ from .session import ToolHandler
 
 CASSETTE_VERSION = 1
 _REDACTED = "[REDACTED]"
+_MAX_DEPTH = 64
 
 
 @dataclass(frozen=True)
@@ -31,16 +32,18 @@ def _normalize_redacted_keys(keys: Iterable[str] | None) -> frozenset[str]:
     return frozenset(k.strip().lower() for k in keys if k and k.strip())
 
 
-def _redact_value(value: Any, redacted_keys: frozenset[str]) -> Any:
+def _redact_value(value: Any, redacted_keys: frozenset[str], _depth: int = 0) -> Any:
     if value is None or not redacted_keys:
         return value
+    if _depth >= _MAX_DEPTH:
+        return _REDACTED
     if isinstance(value, dict):
         return {
-            str(k): _REDACTED if str(k).strip().lower() in redacted_keys else _redact_value(v, redacted_keys)
+            str(k): _REDACTED if str(k).strip().lower() in redacted_keys else _redact_value(v, redacted_keys, _depth + 1)
             for k, v in value.items()
         }
     if isinstance(value, (list, tuple)):
-        return [_redact_value(item, redacted_keys) for item in value]
+        return [_redact_value(item, redacted_keys, _depth + 1) for item in value]
     return value
 
 
@@ -83,7 +86,12 @@ def _deserialize_outcome(data: dict[str, Any]) -> ToolExecutionOutcome:
     rejection_code = _optional_str(data.get("rejectionCode"), "outcome.rejectionCode")
     message = _optional_str(data.get("message"), "outcome.message")
     raw_replayed = data.get("replayed")
-    replayed = bool(raw_replayed) if isinstance(raw_replayed, bool) else False
+    if raw_replayed is None:
+        replayed = False
+    elif isinstance(raw_replayed, bool):
+        replayed = raw_replayed
+    else:
+        raise ValueError("Field 'outcome.replayed' must be a boolean")
     raw_facts = data.get("facts")
     facts = {} if raw_facts is None else _require_dict(raw_facts, "outcome.facts")
     return ToolExecutionOutcome(

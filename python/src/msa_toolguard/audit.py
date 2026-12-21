@@ -28,6 +28,9 @@ DEFAULT_REDACTED_KEYS: frozenset[str] = frozenset(
 )
 
 
+_MAX_DEPTH = 64
+
+
 @dataclass(frozen=True)
 class AuditEntry:
     timestamp: datetime
@@ -38,14 +41,18 @@ class AuditLogFormatter:
     def __init__(self, redacted_keys: Iterable[str] = DEFAULT_REDACTED_KEYS) -> None:
         self.redacted_keys = frozenset(k.strip().lower() for k in redacted_keys if k and k.strip())
 
-    def redact(self, value: Any) -> Any:
+    def redact(self, value: Any, _depth: int = 0) -> Any:
+        if value is None:
+            return None
+        if _depth >= _MAX_DEPTH:
+            return "[REDACTED]"
         if isinstance(value, dict):
             return {
-                str(k): "[REDACTED]" if str(k).strip().lower() in self.redacted_keys else self.redact(v)
+                str(k): "[REDACTED]" if str(k).strip().lower() in self.redacted_keys else self.redact(v, _depth + 1)
                 for k, v in value.items()
             }
         if isinstance(value, (list, tuple)):
-            return [self.redact(item) for item in value]
+            return [self.redact(item, _depth + 1) for item in value]
         return value
 
     def format_event_dict(self, event: ToolExecutionEvent, timestamp: datetime) -> dict[str, Any]:

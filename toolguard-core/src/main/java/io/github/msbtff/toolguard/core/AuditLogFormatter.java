@@ -31,6 +31,7 @@ public final class AuditLogFormatter {
     );
 
     private static final String REDACTED = "[REDACTED]";
+    private static final int MAX_DEPTH = 64;
     private static final AuditLogFormatter DEFAULT_INSTANCE = new AuditLogFormatter(DEFAULT_REDACTED_KEYS);
 
     public record AuditEntry(Instant timestamp, ToolExecutionEvent event) {
@@ -202,6 +203,16 @@ public final class AuditLogFormatter {
     }
 
     public Object redactValue(Object value) {
+        return redactValue(value, 0);
+    }
+
+    private Object redactValue(Object value, int depth) {
+        if (value == null) {
+            return null;
+        }
+        if (depth >= MAX_DEPTH) {
+            return REDACTED;
+        }
         if (value instanceof Map<?, ?> map) {
             Map<String, Object> sanitized = new LinkedHashMap<>();
             for (Map.Entry<?, ?> entry : map.entrySet()) {
@@ -209,7 +220,7 @@ public final class AuditLogFormatter {
                 if (isRedactedKey(key)) {
                     sanitized.put(key, REDACTED);
                 } else {
-                    sanitized.put(key, redactValue(entry.getValue()));
+                    sanitized.put(key, redactValue(entry.getValue(), depth + 1));
                 }
             }
             return sanitized;
@@ -217,7 +228,14 @@ public final class AuditLogFormatter {
         if (value instanceof Collection<?> collection) {
             List<Object> sanitized = new ArrayList<>(collection.size());
             for (Object item : collection) {
-                sanitized.add(redactValue(item));
+                sanitized.add(redactValue(item, depth + 1));
+            }
+            return sanitized;
+        }
+        if (value instanceof Object[] array) {
+            List<Object> sanitized = new ArrayList<>(array.length);
+            for (Object item : array) {
+                sanitized.add(redactValue(item, depth + 1));
             }
             return sanitized;
         }

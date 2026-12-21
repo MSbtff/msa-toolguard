@@ -198,7 +198,12 @@ public final class OutputVerifier {
         }
         if (value instanceof Map<?, ?> map) {
             for (Map.Entry<?, ?> entry : map.entrySet()) {
-                String childPath = path + "." + entry.getKey();
+                Object rawKey = entry.getKey();
+                String keyText = String.valueOf(rawKey);
+                if (rawKey != null && pattern.matcher(keyText).find()) {
+                    return Optional.of(path + ".<key>");
+                }
+                String childPath = path + "." + keyText;
                 Optional<String> matched = findPatternInValue(entry.getValue(), pattern, childPath, depth + 1);
                 if (matched.isPresent()) {
                     return matched;

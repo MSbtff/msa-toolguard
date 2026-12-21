@@ -210,4 +210,27 @@ class H2JdbcApprovalGateUnitTest {
             }
         }
     }
+
+    @Test
+    void rejectsBlankApproverInJdbcGrantApproveAndReject() {
+        try (HikariDataSource ds = newH2DataSource(4)) {
+            JdbcApprovalGate gate = new JdbcApprovalGate(ds);
+            assertThrows(
+                IllegalArgumentException.class,
+                () -> gate.grantByDigest("acct-blank", "refund_payment", "d1", "  ", Duration.ofMinutes(1))
+            );
+            ApprovalTicket ticket = gate.requestApproval(
+                new ApprovalRequest("s-1", "acct-blank", "refund_payment", "req-b1", "d1", Map.of()),
+                Duration.ofMinutes(1)
+            );
+            assertThrows(
+                IllegalArgumentException.class,
+                () -> gate.approveTicket(ticket.approvalId(), "", Duration.ofMinutes(1))
+            );
+            assertThrows(
+                IllegalArgumentException.class,
+                () -> gate.rejectTicket(ticket.approvalId(), "   ", "denied")
+            );
+        }
+    }
 }

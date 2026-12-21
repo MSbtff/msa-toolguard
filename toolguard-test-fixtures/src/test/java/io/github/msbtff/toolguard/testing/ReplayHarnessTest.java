@@ -163,4 +163,24 @@ class ReplayHarnessTest {
             pool.shutdownNow();
         }
     }
+
+    @Test
+    void redactsSecretsInsideObjectArraysAndRejectsNonBooleanReplayedField() {
+        ToolTranscriptRecorder recorder = new ToolTranscriptRecorder();
+        var recordHandler = recorder.record(
+            "batch_lookup",
+            args -> ToolExecutionOutcome.completed(Map.of(
+                "records", new Object[] {Map.of("api_key", "sk-array-secret-1234", "id", 1)}
+            ))
+        );
+        recordHandler.invoke(Map.of("batch", new Object[] {Map.of("password", "pw-array-secret")}));
+        String json = recorder.toJson();
+        assertFalse(json.contains("sk-array-secret-1234"));
+        assertFalse(json.contains("pw-array-secret"));
+        assertTrue(json.contains("[REDACTED]"));
+
+        String badReplayed = "{\"version\":1,\"entries\":[{\"toolName\":\"t\",\"arguments\":{},"
+            + "\"outcome\":{\"status\":\"COMPLETED\",\"replayed\":\"yes\",\"facts\":{}}}]}";
+        assertThrows(IllegalArgumentException.class, () -> ToolTranscriptRecorder.fromJson(badReplayed));
+    }
 }

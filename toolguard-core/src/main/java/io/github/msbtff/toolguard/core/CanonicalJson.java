@@ -347,7 +347,11 @@ public final class CanonicalJson {
                 try {
                     return Long.parseLong(token);
                 } catch (NumberFormatException overflow) {
-                    return Double.parseDouble(token);
+                    double fallback = Double.parseDouble(token);
+                    if (!Double.isFinite(fallback)) {
+                        throw new IllegalArgumentException("Number out of finite range at index " + start);
+                    }
+                    return fallback;
                 }
             }
             double value = Double.parseDouble(token);

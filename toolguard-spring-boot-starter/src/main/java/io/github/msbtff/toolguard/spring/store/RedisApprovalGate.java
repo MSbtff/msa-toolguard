@@ -87,6 +87,57 @@ public final class RedisApprovalGate implements ManageableApprovalGate {
         List.class
     );
 
+    private static final DefaultRedisScript<String> REQUEST_APPROVAL_SCRIPT = new DefaultRedisScript<>(
+        "local targetKey = KEYS[1] "
+            + "local pendingKey = KEYS[2] "
+            + "local ticketPrefix = ARGV[1] "
+            + "local newId = ARGV[2] "
+            + "local nowMs = tonumber(ARGV[3]) "
+            + "local newDocJson = ARGV[4] "
+            + "local storageTtlMs = tonumber(ARGV[5]) "
+            + "local targetTtlMs = tonumber(ARGV[6]) "
+            + "local ids = redis.call('SMEMBERS', targetKey) "
+            + "local bestRaw = nil "
+            + "local bestCreated = nil "
+            + "for _, id in ipairs(ids) do "
+            + "  local raw = redis.call('GET', ticketPrefix .. id) "
+            + "  if not raw then "
+            + "    redis.call('SREM', targetKey, id) "
+            + "  else "
+            + "    local doc = cjson.decode(raw) "
+            + "    if doc.status == 'PENDING' and doc.expiresAtMs >= nowMs then "
+            + "      if bestCreated == nil or doc.createdAtMs < bestCreated then "
+            + "        bestCreated = doc.createdAtMs "
+            + "        bestRaw = raw "
+            + "      end "
+            + "    end "
+            + "  end "
+            + "end "
+            + "if bestRaw ~= nil then "
+            + "  return 'EXISTING:' .. bestRaw "
+            + "end "
+            + "redis.call('SET', ticketPrefix .. newId, newDocJson, 'PX', storageTtlMs) "
+            + "redis.call('SADD', targetKey, newId) "
+            + "local curTtl = redis.call('PTTL', targetKey) "
+            + "if curTtl < targetTtlMs then "
+            + "  redis.call('PEXPIRE', targetKey, targetTtlMs) "
+            + "end "
+            + "redis.call('SADD', pendingKey, newId) "
+            + "return 'CREATED:' .. newDocJson",
+        String.class
+    );
+
+    private static final DefaultRedisScript<Long> EXTEND_TTL_IF_LONGER_SCRIPT = new DefaultRedisScript<>(
+        "local cur = redis.call('PTTL', KEYS[1]) "
+            + "local desired = tonumber(ARGV[1]) "
+            + "if cur == -1 or (cur >= 0 and cur < desired) then "
+            + "  redis.call('PEXPIRE', KEYS[1], desired) "
+            + "  return 1 "
+            + "end "
+            + "return 0",
+        Long.class
+    );
+
     private static final DefaultRedisScript<String> APPROVE_TICKET_SCRIPT = new DefaultRedisScript<>(
         "local raw = redis.call('GET', KEYS[1]) "
             + "if not raw then return 'NOT_FOUND' end "
@@ -184,7 +235,7 @@ public final class RedisApprovalGate implements ManageableApprovalGate {
         Objects.requireNonNull(scopeKey, "scopeKey");
         Objects.requireNonNull(toolName, "toolName");
         Objects.requireNonNull(payloadDigest, "payloadDigest");
-        Objects.requireNonNull(approver, "approver");
+        requireNonBlank(approver, "approver");
         requirePositive(ttl, "ttl");
 
         String approvalId = "apr-" + UUID.randomUUID();
@@ -208,7 +259,7 @@ public final class RedisApprovalGate implements ManageableApprovalGate {
         redisTemplate.opsForValue().set(ticketKey(approvalId), json, storageTtl);
         String target = targetKey(scopeKey, toolName, payloadDigest);
         redisTemplate.opsForSet().add(target, approvalId);
-        redisTemplate.expire(target, storageTtl.plus(Duration.ofMinutes(5)));
+        extendTargetTtl(target, storageTtl.plus(Duration.ofMinutes(5)));
         return approvalId;
     }
 
@@ -218,15 +269,6 @@ public final class RedisApprovalGate implements ManageableApprovalGate {
         requirePositive(ticketTtl, "ticketTtl");
 
         long nowMs = clock.millis();
-        Optional<ApprovalTicket> existing = findActivePendingForTarget(
-            request.scopeKey(),
-            request.toolName(),
-            request.payloadDigest(),
-            nowMs
-        );
-        if (existing.isPresent()) {
-            return existing.get();
-        }
         String approvalId = "apr-" + UUID.randomUUID();
         long expiresAtMs = nowMs + ticketTtl.toMillis();
         Map<String, Object> redactedArgs = redactArguments(request.arguments());
@@ -245,31 +287,36 @@ public final class RedisApprovalGate implements ManageableApprovalGate {
             nowMs,
             expiresAtMs
         );
-        Duration storageTtl = Duration.ofMillis(Math.max(MIN_TTL_MS, ticketTtl.toMillis()));
-        redisTemplate.opsForValue().set(ticketKey(approvalId), json, storageTtl);
+        long storageTtlMs = Math.max(MIN_TTL_MS, ticketTtl.toMillis());
+        long targetTtlMs = storageTtlMs + Duration.ofMinutes(5).toMillis();
         String target = targetKey(request.scopeKey(), request.toolName(), request.payloadDigest());
-        redisTemplate.opsForSet().add(target, approvalId);
-        redisTemplate.expire(target, storageTtl.plus(Duration.ofMinutes(5)));
-        redisTemplate.opsForSet().add(pendingSetKey(), approvalId);
-        return new ApprovalTicket(
+        String response = redisTemplate.execute(
+            REQUEST_APPROVAL_SCRIPT,
+            List.of(target, pendingSetKey()),
+            keyPrefix + "ticket:",
             approvalId,
-            request.scopeKey(),
-            request.toolName(),
-            request.payloadDigest(),
-            ApprovalTicketStatus.PENDING,
-            null,
-            null,
-            Instant.ofEpochMilli(nowMs),
-            Instant.ofEpochMilli(expiresAtMs),
-            null,
-            redactedArgs
+            String.valueOf(nowMs),
+            json,
+            String.valueOf(storageTtlMs),
+            String.valueOf(targetTtlMs)
         );
+        if (response == null) {
+            throw new IllegalStateException("Redis requestApproval script returned null");
+        }
+        Instant now = Instant.ofEpochMilli(nowMs);
+        if (response.startsWith("EXISTING:")) {
+            return deserializeTicket(response.substring("EXISTING:".length()), now);
+        }
+        if (response.startsWith("CREATED:")) {
+            return deserializeTicket(response.substring("CREATED:".length()), now);
+        }
+        throw new IllegalStateException("Unexpected Redis requestApproval response: " + response);
     }
 
     @Override
     public ApprovalTicket approveTicket(String approvalId, String approver, Duration grantTtl) {
         Objects.requireNonNull(approvalId, "approvalId");
-        Objects.requireNonNull(approver, "approver");
+        requireNonBlank(approver, "approver");
         requirePositive(grantTtl, "grantTtl");
 
         long nowMs = clock.millis();
@@ -283,14 +330,14 @@ public final class RedisApprovalGate implements ManageableApprovalGate {
         );
         ApprovalTicket ticket = parseScriptTransition(approvalId, result, Instant.ofEpochMilli(nowMs));
         String target = targetKey(ticket.scopeKey(), ticket.toolName(), ticket.payloadDigest());
-        redisTemplate.expire(target, Duration.ofMillis(Math.max(MIN_TTL_MS, grantTtl.toMillis())).plus(Duration.ofMinutes(5)));
+        extendTargetTtl(target, Duration.ofMillis(Math.max(MIN_TTL_MS, grantTtl.toMillis())).plus(Duration.ofMinutes(5)));
         return ticket;
     }
 
     @Override
     public ApprovalTicket rejectTicket(String approvalId, String approver, String reason) {
         Objects.requireNonNull(approvalId, "approvalId");
-        Objects.requireNonNull(approver, "approver");
+        requireNonBlank(approver, "approver");
 
         long nowMs = clock.millis();
         String result = redisTemplate.execute(
@@ -368,19 +415,20 @@ public final class RedisApprovalGate implements ManageableApprovalGate {
             request.requestId() == null ? "" : request.requestId(),
             String.valueOf(nowMs)
         );
-        if (outcome != null && outcome.size() >= 3) {
-            String kind = String.valueOf(outcome.get(0));
-            String approvalId = String.valueOf(outcome.get(1));
-            String approver = String.valueOf(outcome.get(2));
-            if ("APPROVED".equals(kind)) {
-                return ApprovalDecision.approve(approvalId, approver.isBlank() ? null : approver);
-            }
-            if ("PENDING".equals(kind)) {
-                return ApprovalDecision.pendingApproval(
-                    approvalId,
-                    "Approval pending for tool '" + request.toolName() + "' (ticket " + approvalId + ")"
-                );
-            }
+        if (outcome == null || outcome.size() < 3) {
+            throw new IllegalStateException("Redis approval check script returned invalid result");
+        }
+        String kind = String.valueOf(outcome.get(0));
+        String approvalId = String.valueOf(outcome.get(1));
+        String approver = String.valueOf(outcome.get(2));
+        if ("APPROVED".equals(kind)) {
+            return ApprovalDecision.approve(approvalId, approver.isBlank() ? null : approver);
+        }
+        if ("PENDING".equals(kind)) {
+            return ApprovalDecision.pendingApproval(
+                approvalId,
+                "Approval pending for tool '" + request.toolName() + "' (ticket " + approvalId + ")"
+            );
         }
         if (autoPendingTicketTtl != null) {
             ApprovalTicket created = requestApproval(request, autoPendingTicketTtl);
@@ -396,32 +444,20 @@ public final class RedisApprovalGate implements ManageableApprovalGate {
         );
     }
 
-    private Optional<ApprovalTicket> findActivePendingForTarget(
-        String scopeKey,
-        String toolName,
-        String payloadDigest,
-        long nowMs
-    ) {
-        String target = targetKey(scopeKey, toolName, payloadDigest);
-        Set<String> ids = redisTemplate.opsForSet().members(target);
-        if (ids == null || ids.isEmpty()) {
-            return Optional.empty();
+    private void extendTargetTtl(String targetKey, Duration desiredTtl) {
+        redisTemplate.execute(
+            EXTEND_TTL_IF_LONGER_SCRIPT,
+            List.of(targetKey),
+            String.valueOf(Math.max(MIN_TTL_MS, desiredTtl.toMillis()))
+        );
+    }
+
+    private static String requireNonBlank(String value, String name) {
+        Objects.requireNonNull(value, name);
+        if (value.isBlank()) {
+            throw new IllegalArgumentException(name + " must not be blank");
         }
-        Instant now = Instant.ofEpochMilli(nowMs);
-        ApprovalTicket best = null;
-        for (String id : ids) {
-            String raw = redisTemplate.opsForValue().get(ticketKey(id));
-            if (raw == null) {
-                redisTemplate.opsForSet().remove(target, id);
-                continue;
-            }
-            ApprovalTicket ticket = deserializeTicket(raw, now);
-            if (ticket.status() == ApprovalTicketStatus.PENDING
-                && (best == null || ticket.createdAt().isBefore(best.createdAt()))) {
-                best = ticket;
-            }
-        }
-        return Optional.ofNullable(best);
+        return value;
     }
 
     private ApprovalTicket parseScriptTransition(String approvalId, String result, Instant now) {

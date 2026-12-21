@@ -31,7 +31,12 @@ def session_dispatcher(session: ToolSession) -> ToolDispatcher:
                 "code": "POLICY_DENIED",
             }
         raw_request_id = arguments.get("requestId")
-        request_id = raw_request_id if isinstance(raw_request_id, str) else None
+        if raw_request_id is not None and not isinstance(raw_request_id, str):
+            return {
+                "error": "requestId must be a string",
+                "code": "POLICY_DENIED",
+            }
+        request_id = raw_request_id
         tool_args = {k: v for k, v in arguments.items() if k != "requestId"} if "requestId" in arguments else dict(arguments)
         try:
             outcome = session.execute(name or "", tool_args, request_id=request_id)
@@ -106,7 +111,7 @@ class LoopbackMcpServer:
                 authorization = self.headers.get("Authorization", "")
                 if (
                     self.path != "/mcp"
-                    or self.headers.get("Origin")
+                    or self.headers.get("Origin") is not None
                     or not hmac.compare_digest(
                         authorization.encode("utf-8"),
                         f"Bearer {endpoint.secret}".encode("utf-8"),

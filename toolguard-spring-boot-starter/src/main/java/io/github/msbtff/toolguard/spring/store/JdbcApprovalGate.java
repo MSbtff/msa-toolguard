@@ -131,7 +131,7 @@ public final class JdbcApprovalGate implements ManageableApprovalGate {
         Objects.requireNonNull(scopeKey, "scopeKey");
         Objects.requireNonNull(toolName, "toolName");
         Objects.requireNonNull(payloadDigest, "payloadDigest");
-        Objects.requireNonNull(approver, "approver");
+        requireNonBlank(approver, "approver");
         requirePositive(ttl, "ttl");
 
         String approvalId = "apr-" + UUID.randomUUID();
@@ -200,7 +200,7 @@ public final class JdbcApprovalGate implements ManageableApprovalGate {
     @Override
     public ApprovalTicket approveTicket(String approvalId, String approver, Duration grantTtl) {
         Objects.requireNonNull(approvalId, "approvalId");
-        Objects.requireNonNull(approver, "approver");
+        requireNonBlank(approver, "approver");
         requirePositive(grantTtl, "grantTtl");
 
         long nowMs = clock.millis();
@@ -208,52 +208,58 @@ public final class JdbcApprovalGate implements ManageableApprovalGate {
         String sql = "UPDATE " + tableName
             + " SET status = ?, approver = ?, reason = NULL, expires_at_ms = ?, updated_at_ms = ?"
             + " WHERE approval_id = ? AND status = ? AND expires_at_ms >= ?";
-        try (Connection conn = dataSource.getConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
-            ps.setQueryTimeout(queryTimeoutSeconds);
-            ps.setString(1, ApprovalTicketStatus.APPROVED.name());
-            ps.setString(2, approver);
-            ps.setLong(3, newExpiresAtMs);
-            ps.setLong(4, nowMs);
-            ps.setString(5, approvalId);
-            ps.setString(6, ApprovalTicketStatus.PENDING.name());
-            ps.setLong(7, nowMs);
-            int updated = ps.executeUpdate();
-            if (updated == 0) {
-                throwTransitionFailure(approvalId);
+        try (Connection conn = dataSource.getConnection()) {
+            try (PreparedStatement ps = conn.prepareStatement(sql)) {
+                ps.setQueryTimeout(queryTimeoutSeconds);
+                ps.setString(1, ApprovalTicketStatus.APPROVED.name());
+                ps.setString(2, approver);
+                ps.setLong(3, newExpiresAtMs);
+                ps.setLong(4, nowMs);
+                ps.setString(5, approvalId);
+                ps.setString(6, ApprovalTicketStatus.PENDING.name());
+                ps.setLong(7, nowMs);
+                int updated = ps.executeUpdate();
+                if (updated == 0) {
+                    throwTransitionFailure(conn, approvalId, Instant.ofEpochMilli(nowMs));
+                }
             }
+            return findTicketOn(conn, approvalId, Instant.ofEpochMilli(nowMs))
+                .orElseThrow(() -> new IllegalStateException("Approval ticket vanished after update: " + approvalId));
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to approve JDBC approval ticket '" + approvalId + "'", e);
         }
-        return findTicket(approvalId).orElseThrow();
     }
 
     @Override
     public ApprovalTicket rejectTicket(String approvalId, String approver, String reason) {
         Objects.requireNonNull(approvalId, "approvalId");
-        Objects.requireNonNull(approver, "approver");
+        requireNonBlank(approver, "approver");
 
         long nowMs = clock.millis();
         String safeReason = reason == null ? "" : reason;
         String sql = "UPDATE " + tableName
             + " SET status = ?, approver = ?, reason = ?, updated_at_ms = ?"
             + " WHERE approval_id = ? AND status = ? AND expires_at_ms >= ?";
-        try (Connection conn = dataSource.getConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
-            ps.setQueryTimeout(queryTimeoutSeconds);
-            ps.setString(1, ApprovalTicketStatus.REJECTED.name());
-            ps.setString(2, approver);
-            ps.setString(3, safeReason);
-            ps.setLong(4, nowMs);
-            ps.setString(5, approvalId);
-            ps.setString(6, ApprovalTicketStatus.PENDING.name());
-            ps.setLong(7, nowMs);
-            int updated = ps.executeUpdate();
-            if (updated == 0) {
-                throwTransitionFailure(approvalId);
+        try (Connection conn = dataSource.getConnection()) {
+            try (PreparedStatement ps = conn.prepareStatement(sql)) {
+                ps.setQueryTimeout(queryTimeoutSeconds);
+                ps.setString(1, ApprovalTicketStatus.REJECTED.name());
+                ps.setString(2, approver);
+                ps.setString(3, safeReason);
+                ps.setLong(4, nowMs);
+                ps.setString(5, approvalId);
+                ps.setString(6, ApprovalTicketStatus.PENDING.name());
+                ps.setLong(7, nowMs);
+                int updated = ps.executeUpdate();
+                if (updated == 0) {
+                    throwTransitionFailure(conn, approvalId, Instant.ofEpochMilli(nowMs));
+                }
             }
+            return findTicketOn(conn, approvalId, Instant.ofEpochMilli(nowMs))
+                .orElseThrow(() -> new IllegalStateException("Approval ticket vanished after update: " + approvalId));
         } catch (SQLException e) {
             throw new IllegalStateException("Failed to reject JDBC approval ticket '" + approvalId + "'", e);
         }
-        return findTicket(approvalId).orElseThrow();
     }
 
     @Override
@@ -280,20 +286,26 @@ public final class JdbcApprovalGate implements ManageableApprovalGate {
     @Override
     public Optional<ApprovalTicket> findTicket(String approvalId) {
         Objects.requireNonNull(approvalId, "approvalId");
+        try (Connection conn = dataSource.getConnection()) {
+            return findTicketOn(conn, approvalId, clock.instant());
+        } catch (SQLException e) {
+            throw new IllegalStateException("Failed to find JDBC approval ticket '" + approvalId + "'", e);
+        }
+    }
+
+    private Optional<ApprovalTicket> findTicketOn(Connection conn, String approvalId, Instant now) throws SQLException {
         String sql = "SELECT approval_id, scope_key, tool_name, payload_digest, status, approver, reason,"
             + " arguments_json, consumed_request_id, created_at_ms, expires_at_ms FROM " + tableName
             + " WHERE approval_id = ?";
-        try (Connection conn = dataSource.getConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setQueryTimeout(queryTimeoutSeconds);
             ps.setString(1, approvalId);
             try (ResultSet rs = ps.executeQuery()) {
                 if (!rs.next()) {
                     return Optional.empty();
                 }
-                return Optional.of(readTicket(rs, clock.instant()));
+                return Optional.of(readTicket(rs, now));
             }
-        } catch (SQLException e) {
-            throw new IllegalStateException("Failed to find JDBC approval ticket '" + approvalId + "'", e);
         }
     }
 
@@ -548,8 +560,8 @@ public final class JdbcApprovalGate implements ManageableApprovalGate {
         }
     }
 
-    private void throwTransitionFailure(String approvalId) {
-        Optional<ApprovalTicket> existing = findTicket(approvalId);
+    private void throwTransitionFailure(Connection conn, String approvalId, Instant now) throws SQLException {
+        Optional<ApprovalTicket> existing = findTicketOn(conn, approvalId, now);
         if (existing.isEmpty()) {
             throw new IllegalArgumentException("Approval ticket not found: " + approvalId);
         }
@@ -592,6 +604,14 @@ public final class JdbcApprovalGate implements ManageableApprovalGate {
         }
         Object redacted = AuditLogFormatter.defaults().redactValue(arguments);
         return redacted instanceof Map<?, ?> map ? (Map<String, Object>) map : Map.of();
+    }
+
+    private static String requireNonBlank(String value, String name) {
+        Objects.requireNonNull(value, name);
+        if (value.isBlank()) {
+            throw new IllegalArgumentException(name + " must not be blank");
+        }
+        return value;
     }
 
     private static void requirePositive(Duration duration, String name) {
