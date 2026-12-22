@@ -26,6 +26,13 @@ from .approval import (
     InMemoryApprovalGate,
 )
 from .audit import DEFAULT_REDACTED_KEYS, AuditEntry, AuditLogFormatter, AuditTrailListener, JsonlFileAuditSink
+from .audit_analysis import (
+    AuditLineError,
+    AuditSummary,
+    AuditVerificationReport,
+    summarize_audit_jsonl,
+    verify_audit_jsonl,
+)
 from .digest import canonical_json, canonical_sha256
 from .evidence import EvidenceLedger
 from .mcp import DEFAULT_MCP_TOKEN_ENV, MCP_PROTOCOL_VERSION, LoopbackMcpServer, session_dispatcher
@@ -127,8 +134,11 @@ __all__ = [
     "ApprovalTicket",
     "ApprovalTicketStatus",
     "AuditEntry",
+    "AuditLineError",
     "AuditLogFormatter",
+    "AuditSummary",
     "AuditTrailListener",
+    "AuditVerificationReport",
     "CircuitBreakerDecision",
     "CircuitBreakerPolicy",
     "CircuitBreakerState",
@@ -194,6 +204,7 @@ __all__ = [
     "parse_opencode_jsonl",
     "sanitize_agent_env",
     "session_dispatcher",
+    "summarize_audit_jsonl",
     "to_anthropic_tool",
     "to_anthropic_tools",
     "to_mcp_tool",
@@ -201,4 +212,5 @@ __all__ = [
     "to_openai_tool",
     "to_openai_tools",
     "validate_a2a_token",
+    "verify_audit_jsonl",
 ]

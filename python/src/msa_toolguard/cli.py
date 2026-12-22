@@ -10,6 +10,7 @@ import sys
 from typing import Any, Sequence, TextIO
 
 from .approval import ApprovalTicket
+from .audit_analysis import summarize_audit_jsonl, verify_audit_jsonl
 from .policy import ToolPolicyBundle
 from .schema import export_tools_json, to_anthropic_tools, to_mcp_tools, to_openai_tools
 from .sqlite_approval import DEFAULT_APPROVAL_TABLE_NAME, SQLiteApprovalGate
@@ -39,7 +40,7 @@ def _serialize_ticket(ticket: ApprovalTicket) -> dict[str, Any]:
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="toolguard",
-        description="Validate ToolPolicyBundle contracts, export LLM tool schemas, and manage SQLite HITL approvals.",
+        description="Validate ToolPolicyBundle contracts, export LLM tool schemas, analyze JSONL audit logs, and manage SQLite HITL approvals.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -106,6 +107,50 @@ def _build_parser() -> argparse.ArgumentParser:
         type=float,
         default=0.0,
         help="Delete inactive/expired tickets updated before now minus this many seconds (default: 0).",
+    )
+
+    p_audit = sub.add_parser("audit", help="Verify and summarize JSONL audit log files.")
+    audit_sub = p_audit.add_subparsers(dest="audit_command", required=True)
+
+    p_audit_verify = audit_sub.add_parser(
+        "verify",
+        help="Verify JSONL audit log files against audit-event-v1 and evidence-record-v1 schemas.",
+    )
+    p_audit_verify.add_argument("files", nargs="+", help="Path(s) to JSONL audit log files.")
+    p_audit_verify.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON verification report.")
+    p_audit_verify.add_argument(
+        "--check-secrets",
+        action="store_true",
+        help="Fail verification if unredacted secret patterns or unmasked sensitive keys appear.",
+    )
+    p_audit_verify.add_argument(
+        "--events-only",
+        action="store_true",
+        help="Reject evidence records and require strictly audit-event-v1 lines.",
+    )
+
+    p_audit_summary = audit_sub.add_parser(
+        "summary",
+        help="Summarize executions, blocked violations, shadow violations, and rollout readiness.",
+    )
+    p_audit_summary.add_argument("files", nargs="+", help="Path(s) to JSONL audit log files.")
+    p_audit_summary.add_argument("--session", default=None, help="Optional sessionId filter.")
+    p_audit_summary.add_argument("--tool", default=None, help="Optional toolName filter.")
+    p_audit_summary.add_argument(
+        "--format",
+        choices=("text", "json", "markdown"),
+        default="text",
+        help="Output format (default: text).",
+    )
+    p_audit_summary.add_argument(
+        "--fail-on-shadow",
+        action="store_true",
+        help="Exit with code 1 if any shadowed policy violation is present.",
+    )
+    p_audit_summary.add_argument(
+        "--fail-on-blocked",
+        action="store_true",
+        help="Exit with code 1 if any blocked violation is present.",
     )
 
     return parser
@@ -204,6 +249,52 @@ def _handle_approvals(args: argparse.Namespace, out: TextIO, err: TextIO) -> int
     return 2
 
 
+def _handle_audit(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
+    subcmd = args.audit_command
+    if subcmd == "verify":
+        report = verify_audit_jsonl(
+            args.files,
+            check_secrets=args.check_secrets,
+            allow_evidence=not args.events_only,
+        )
+        if args.as_json:
+            _write_json(out, report.to_dict())
+        elif report.valid:
+            out.write(
+                f"VALID files={report.files_checked} lines={report.total_lines} "
+                f"events={report.event_count} evidence={report.evidence_count}\n"
+            )
+        else:
+            err.write(
+                f"INVALID files={report.files_checked} lines={report.total_lines} "
+                f"errors={len(report.errors)}\n"
+            )
+            for item in report.errors:
+                err.write(f"  {item.file}:{item.line} [{item.code}] {item.message}\n")
+        return 0 if report.valid else 1
+
+    if subcmd == "summary":
+        summary = summarize_audit_jsonl(
+            args.files,
+            session_id=args.session,
+            tool_name=args.tool,
+        )
+        if args.format == "json":
+            _write_json(out, summary.to_dict())
+        elif args.format == "markdown":
+            out.write(summary.to_markdown())
+        else:
+            out.write(summary.to_text())
+        if args.fail_on_shadow and summary.shadowed_violations > 0:
+            return 1
+        if args.fail_on_blocked and summary.blocked_executions > 0:
+            return 1
+        return 0
+
+    err.write(f"Unsupported audit subcommand: {subcmd}\n")
+    return 2
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
@@ -227,6 +318,8 @@ def main(
             return _handle_export_schema(parsed, out)
         if parsed.command == "approvals":
             return _handle_approvals(parsed, out, err)
+        if parsed.command == "audit":
+            return _handle_audit(parsed, out, err)
         err.write(f"Unknown command: {parsed.command}\n")
         return 2
     except Exception as exc:
