@@ -3,7 +3,7 @@
 Java 21 / Spring Boot 4 및 Python 3.10+ 환경에서 LLM·AI 에이전트의 도구(Tool) 호출을 결정론적으로 통제하는 **도구 실행 가드레일·HITL 승인 게이트·복원력(레이트 리미터/서킷 브레이커)·분산 멱등성·근거/시크릿 검증 미들웨어 라이브러리**입니다.
 
 LLM은 확률적 추론에 기반하므로 시스템 프롬프트만으로는 권한 격리, 고위험 작업 승인, 호출 순서 보장, 중복 쓰기 방지, 과호출·장애 전파 차단, 타임아웃 격리, 출력 사실·시크릿 유출 검증을 신뢰 경계(Trust Boundary)로 강제할 수 없습니다.  
-`msa-toolguard`는 **정책 엔진·번들 로더(`ToolPolicyBundle`), MCP/OpenAI/Anthropic 스키마 자동 생성기(`ToolSchemaExporter`), 영속 HITL 승인 게이트(`ManageableApprovalGate`), 슬라이딩 윈도우 레이트 리미터·3-상태 서킷 브레이커, 가상 스레드 타임아웃 격리, 분산 멱등성 스토어(`ToolExecutionStore`), 불변 근거 원장(`EvidenceLedger`), 출력·시크릿 유출 검증기(`OutputVerifier`)**를 코드 레벨 실행 레이어로 제공하여 에이전트와 백엔드 시스템 사이에 결정론적 안전 경계를 구축합니다.
+`msa-toolguard`는 **정책 엔진·번들 로더(`ToolPolicyBundle`), Shadow/Dry-Run 점진 적용 감사 모드(`EnforcementMode`), MCP/OpenAI/Anthropic 스키마 자동 생성기(`ToolSchemaExporter`), 영속 HITL 승인 게이트(`ManageableApprovalGate`), 슬라이딩 윈도우 레이트 리미터·3-상태 서킷 브레이커, 가상 스레드 타임아웃 격리, 분산 멱등성 스토어(`ToolExecutionStore`), 불변 근거 원장(`EvidenceLedger`), 출력·시크릿 유출 검증기(`OutputVerifier`), OpenTelemetry 트레이싱·JSONL 감사 파일 싱크**를 코드 레벨 실행 레이어로 제공하여 에이전트와 백엔드 시스템 사이에 결정론적 안전 경계를 구축합니다.
 
 > **설계 배경**: MSA 환경의 분산 폐기 멱등성(G4) 처리 및 MCP/A2A 기반 `PENDING` 상태 조사 에이전트 운영 과정에서 드러난 문제(테넌트 스코프 이탈, 재시도 중복 쓰기, 미승인 고위험 변경, 다운스트림 장애 연쇄 전파·행(hang), 시크릿 유출·미검증 출력, 스키마-정책 불일치, 결정론적 회귀 테스트·감사 부재)를 범용 백엔드 라이브러리로 일반화했습니다.
 
@@ -19,13 +19,13 @@ LLM은 확률적 추론에 기반하므로 시스템 프롬프트만으로는 �
 ┌─────────────────────────────────────────────────────────────────────────┐
 │                             msa-toolguard                               │
 │  1. Pre-Execution  : SessionDeadline · AccessLevel · DAG · Scope ·      │
-│                      Declarative DenyRules · CircuitBreaker ·           │
-│                      RateLimiter · ApprovalGate(HITL Ticket) · Budget   │
+│                      Declarative DenyRules · EnforcementMode(SHADOW) ·  │
+│                      CircuitBreaker · RateLimiter · ApprovalGate · Budget│
 │  2. Execution      : Idempotency Key · Distributed Lock / Lua Fencing · │
 │                      Java 21 Virtual-Thread Timeout → PENDING           │
 │  3. Post-Execution : EvidenceLedger(E1..En) · Replay Sync ·             │
 │                      OutputVerifier(Invariants + Secret Leak Guard) ·   │
-│                      AuditLogFormatter(JSONL / Markdown / Redaction)    │
+│                      AuditLogFormatter · JsonlFileAuditSink · OTel      │
 └─────────────────────────────────────────────────────────────────────────┘
        │  Policy-Compliant, Approved, Resilient & Verified Call
        ▼
@@ -48,8 +48,11 @@ LLM은 확률적 추론에 기반하므로 시스템 프롬프트만으로는 �
   - 대소문자 무시 재귀 금지 키(`FORBID_KEYS`), 허용 키 화이트리스트(`ALLOWED_KEYS`), 정수 범위(`INTEGER_RANGE`), 값 정규식 패턴 차단(`FORBID_VALUE_PATTERN`) (`POLICY_DENIED`)
   - 4종 규칙 모두 `contracts/tool-policy-v1.schema.json`과 양방향 직렬화되며, 비선언적 커스텀 람다나 비호환 외부 정규식 플래그는 직렬화 시 fail-closed 차단
 - **공통 정책 번들 (`ToolPolicyBundle`, `contracts/tool-policy-bundle-v1.schema.json`)**:
-  - 복수 도구 정책과 세션 기본값(`maxAccessLevel`, `maxTotalCalls`, `sessionTimeoutMs`)을 단일 JSON 파일로 외부화하여 Java와 Python이 바이트 단위로 동일한 정규화 SHA-256 다이제스트(`toCanonicalDigest()` / `canonical_digest()`)로 공유
-  - 로드 시점에 중복 도구명·미존재 `requires` 대상·DAG 순환 의존성(3-color DFS)을 즉시 검증하고, Spring Boot에서는 `toolguard.policy-bundle-location`으로 기동 시 자동 로딩
+  - 복수 도구 정책과 세션 기본값(`maxAccessLevel`, `maxTotalCalls`, `sessionTimeoutMs`, `enforcementMode`)을 단일 JSON 파일로 외부화하여 Java와 Python이 바이트 단위로 동일한 정규화 SHA-256 다이제스트(`toCanonicalDigest()` / `canonical_digest()`)로 공유
+  - 로드 시점에 중복 도구명·미존재 `requires` 대상·DAG 순환 의존성(3-color DFS)·미정의 오타 필드를 즉시 검증하고, Spring Boot에서는 `toolguard.policy-bundle-location`으로 기동 시 자동 로딩
+- **Shadow / Dry-Run 점진 적용 감사 모드 (`EnforcementMode`: `ENFORCE` | `SHADOW`)**:
+  - 신규 정책을 프로덕션에 단계적으로 도입할 때 `EnforcementMode.SHADOW`를 지정하면 정책·운영 위반 7종(`PREREQUISITE_NOT_MET`, `POLICY_DENIED`, `MISSING_IDEMPOTENCY_KEY`, `CALL_BUDGET_EXCEEDED`, `CIRCUIT_OPEN`, `RATE_LIMITED`, `APPROVAL_REQUIRED`)을 실행 차단 대신 `shadowed=true` 감사 이벤트·`toolguard.tool.shadow_violations` 전용 메트릭·`toolguard.shadow.*` OTel 스팬으로 기록하고 실행을 진행 (리스너 오류가 실트래픽을 깨뜨리지 않도록 격리)
+  - 핵심 격리·무결성 경계 5종(`UNREGISTERED_TOOL`, `ACCESS_DENIED`, `SCOPE_VIOLATION`, `IDEMPOTENCY_CONFLICT`, `SESSION_TIMEOUT`)은 `SHADOW` 모드에서도 항상 fail-closed 차단 유지
 - **슬라이딩 윈도우 레이트 리미터 (`ToolRateLimiter` → `RATE_LIMITED`)**:
   - `(scopeKey, toolName)`별 `maxCalls` / `window` 슬라이딩 윈도우 로그 제한
   - `InMemoryToolRateLimiter`(유계 LRU) 및 `RedisToolRateLimiter`(단일 키 Sorted Set + Lua 원자 스크립트, Redis Cluster 호환) 제공
@@ -80,15 +83,18 @@ LLM은 확률적 추론에 기반하므로 시스템 프롬프트만으로는 �
   - `RedisToolExecutionStore`: 충돌 없는 SHA-256 키, `SET NX PX` 분산 락, Lua 원자적 펜싱 쓰기(`FENCED_SET_SCRIPT`) 및 Lua 락 해제
   - `ToolGuardRetentionCleaner`: `toolguard.retention.*` 설정으로 완료 실행 기록·만료 승인 티켓을 주기적으로 자동 정리
 
-### 3. Post-Execution & Schema Export: 근거 원장·시크릿 유출 차단·자가수정·감사·도구 스키마 자동 생성
+### 3. Post-Execution, Observability & Schema Export: 근거 원장·시크릿 유출 차단·관측성·도구 스키마 자동 생성
 
-도구 실행 결과를 불변 근거로 기록하고, 최종 구조화 출력 검증 및 LLM 도구 스키마 자동 내보내기를 제공합니다.
+도구 실행 결과를 불변 근거로 기록하고, 최종 구조화 출력 검증·관측성(OpenTelemetry/Micrometer/JSONL 파일 싱크)·LLM 도구 스키마 자동 내보내기를 제공합니다.
 
 - **불변 근거 원장 (`EvidenceLedger`)**: 모든 도구 실행 결과를 순번(`E1`, `E2`, ...)과 Canonical SHA-256 다이제스트로 호스트 측 원장에 자동 기록
 - **출력·시크릿 유출 검증 및 자가수정 루프 (`OutputVerifier`, `VerifiedAgentRunner`)**:
   - 필수 도구 실행 여부, 근거 ID 시퀀스 일치, 도메인 불변식(Invariant) 검증
-  - `forbidDefaultSecrets()`, `forbidOutputKeys(...)`, `forbidOutputPattern(...)`으로 최종 `AgentOutput`의 결론·속성 중첩 구조 내 Bearer 토큰, API 키(`sk-`, `ghp_`, `AKIA` 등), PEM 개인키, 민감 키 유출을 값 미노출 상태로 차단(`SECRET_LEAK_DETECTED`, `FORBIDDEN_OUTPUT_KEY`, `FORBIDDEN_OUTPUT_PATTERN`)하고 `maxAttempts` 내에서 자가수정 유도
-- **구조화 감사 로깅 및 민감정보 마스킹 (`AuditLogFormatter`)**: `contracts/audit-event-v1.schema.json` 호환 JSONL / 세션 JSON / Markdown 직렬화 및 민감 키 재귀 `[REDACTED]` 마스킹
+  - `forbidDefaultSecrets()`, `forbidOutputKeys(...)`, `forbidOutputPattern(...)`으로 최종 `AgentOutput`의 결론·속성 중첩 구조(값과 Map/Dict 키 모두) 내 Bearer 토큰, API 키(`sk-`, `ghp_`, `AKIA` 등), PEM 개인키, 민감 키 유출을 값 미노출 상태(`attributes.<key>`)로 차단(`SECRET_LEAK_DETECTED`, `FORBIDDEN_OUTPUT_KEY`, `FORBIDDEN_OUTPUT_PATTERN`)하고 `maxAttempts` 내에서 자가수정 유도
+- **구조화 감사 로깅, 스레드 안전 JSONL 파일 싱크 및 선택적 OpenTelemetry 트레이싱**:
+  - `AuditLogFormatter`: `contracts/audit-event-v1.schema.json` 호환 JSONL / 세션 JSON / Markdown(`Shadowed` 집계 및 `SHADOW:<CODE>` 포함) 직렬화 및 중첩 깊이 상한(`MAX_DEPTH=64`)·배열 포함 민감 키 재귀 `[REDACTED]` 마스킹
+  - `JsonlFileAuditSink` (Java & Python): 멀티스레드 환경에서도 라인 인터리빙 없이 감사 이벤트와 근거 레코드를 append-only JSONL 파일로 안전하게 기록 (`toolguard.audit.jsonl-file-path`로 Spring Boot 자동 구성 지원)
+  - `OpenTelemetryToolExecutionListener` (Spring Boot Starter, `compileOnly io.opentelemetry:opentelemetry-api`): 클래스패스에 OpenTelemetry가 있을 때만 자동 등록되어 `toolguard.tool.<name>` / `toolguard.shadow.<name>` 내부 스팬, `toolguard.*` 속성, `toolguard.shadow_violation` 이벤트를 발행
 - **정책 기반 도구 스키마 자동 생성 (`ToolSchemaExporter` / `msa_toolguard.schema`)**:
   - `ToolPolicy`, `ToolPolicyBundle`, `ToolSession`에서 MCP `2025-03-26` `tools/list`(`annotations`: `readOnlyHint`, `destructiveHint`, `idempotentHint` 포함), OpenAI Function Calling, Anthropic Tools JSON Schema를 자동 생성 (Java↔Python 바이트 동일 출력)
   - `boundParameters`·`FORBID_KEYS` 자동 제거, `ALLOWED_KEYS`(`additionalProperties: false`)·`INTEGER_RANGE` 반영, `requireIdempotencyKey` 시 `requestId` 필수 속성 자동 주입, `READ_ONLY` 세션에서 `MUTATING` 도구 기본 숨김
@@ -128,6 +134,7 @@ dependencies {
 toolguard:
   enabled: true
   default-access-level: READ_ONLY
+  default-enforcement-mode: ENFORCE
   default-max-total-calls: 20
   default-session-timeout: 60s
   policy-bundle-location: classpath:toolguard-policies.json
@@ -173,6 +180,11 @@ toolguard:
     purge-interval: 1h
   audit:
     enabled: true
+    jsonl-file-path: logs/toolguard-audit.jsonl
+    jsonl-flush-on-write: true
+  tracing:
+    enabled: true
+    instrumentation-name: io.github.msbtff.toolguard
 ```
 
 ### 3. `@GuardedTool` 등록, 복원력·승인·세션 실행
@@ -235,7 +247,7 @@ ToolExecutionOutcome detail = session.execute("get_disposal", Map.of());
 ToolExecutionOutcome retried = session.execute("retry_disposal", Map.of("mode", "safe"), "req-uuid-1");
 ```
 
-실행 결과, 정책 위반(`RATE_LIMITED`, `CIRCUIT_OPEN`, `APPROVAL_REQUIRED` 포함), 핸들러 장애 이벤트는 SLF4J 감사 로그(`WARN`/`INFO`)와 Micrometer 메트릭(`toolguard.tool.calls`, `toolguard.tool.violations`, `toolguard.tool.duration`)으로 자동 발행됩니다.
+실행 결과, 정책 위반(`RATE_LIMITED`, `CIRCUIT_OPEN`, `APPROVAL_REQUIRED` 포함), 섀도 위반, 핸들러 장애 이벤트는 SLF4J 감사 로그(`WARN`/`INFO`), JSONL 감사 파일(`JsonlFileAuditSink`), Micrometer 메트릭(`toolguard.tool.calls`, `toolguard.tool.violations`, `toolguard.tool.shadow_violations`, `toolguard.tool.duration`), 선택적 OpenTelemetry 스팬(`OpenTelemetryToolExecutionListener`)으로 자동 발행됩니다.
 
 ### 4. 근거·시크릿 유출 검증 및 자가수정 루프 (`VerifiedAgentRunner`)
 
@@ -308,16 +320,30 @@ with LoopbackMcpServer.for_bundle(
 
 Java `ToolTranscriptRecorder`와 Python `msa_toolguard.ToolTranscriptRecorder` 모두 버전드 JSON VCR 카세트(`cassetteVersion: 1`)로 도구 호출을 녹화·재생하며, 민감 키(`[REDACTED]`)를 자동 마스킹해 외부 LLM·네트워크 없이 회귀 테스트를 실행할 수 있습니다. ([`ReplayHarnessTest.java`](toolguard-test-fixtures/src/test/java/io/github/msbtff/toolguard/testing/ReplayHarnessTest.java), [`test_vcr.py`](python/tests/test_vcr.py))
 
+### 7. 운영 CLI (`python -m msa_toolguard`) & Spring Boot Actuator (`/actuator/toolguard`)
+
+- **Python CLI**: CI 정책 검증·다이제스트 산출·도구 스키마 생성·SQLite HITL 승인 티켓 운영을 지원합니다.
+
+```bash
+PYTHONPATH=python/src python3 -m msa_toolguard validate policies.json --json
+PYTHONPATH=python/src python3 -m msa_toolguard digest policies.json
+PYTHONPATH=python/src python3 -m msa_toolguard export-schema policies.json --format mcp --pretty
+PYTHONPATH=python/src python3 -m msa_toolguard approvals list --db toolguard_approvals.db
+PYTHONPATH=python/src python3 -m msa_toolguard approvals approve <approval-id> --db toolguard_approvals.db --approver ops-lead --ttl-seconds 300
+```
+
+- **Spring Boot Actuator (`/actuator/toolguard`)**: `spring-boot-actuator`가 클래스패스에 있을 때 자동 활성화되어 런타임 설정·`defaultEnforcementMode`·로드된 `ToolPolicyBundle` 다이제스트·대기 승인 티켓 조회(`GET /actuator/toolguard`, `GET /actuator/toolguard/approvals`, `GET /actuator/toolguard/bundle`)와 티켓 승인·거절·철회·보존 정리(`POST /actuator/toolguard/{approve|reject|revoke|purge}`)를 제공합니다.
+
 ---
 
 ## 모듈 구성
 
 | 모듈 | 역할 | 의존성 |
 |---|---|---|
-| `toolguard-core` | 정책·선언적 `DenyRules`·`ToolPolicyBundle`·`ToolSchemaExporter`·예산·스코프·HITL `ApprovalGate`·`ToolRateLimiter`·`ToolCircuitBreaker`·가상 스레드 타임아웃·근거 원장·시크릿 유출 차단 `OutputVerifier`·`VerifiedAgentRunner`·`AuditLogFormatter`·멱등 실행 코어 | 순수 Java 21 (외부 런타임 의존성 없음) |
-| `toolguard-spring-boot-starter` | Spring Boot 4 AutoConfiguration, `@GuardedTool`, `Jdbc/RedisToolExecutionStore`, `Jdbc/RedisApprovalGate`, `RedisToolRateLimiter`, `RedisToolCircuitBreaker`, `ToolGuardRetentionCleaner`, 선택적 `/actuator/toolguard` 엔드포인트, SLF4J 감사 로그, Micrometer 메트릭 | Spring Boot 4.1+, JDBC/Redis/Actuator/Micrometer (optional) |
+| `toolguard-core` | 정책·선언적 `DenyRules`·`ToolPolicyBundle`·`EnforcementMode`(ENFORCE/SHADOW)·`ToolSchemaExporter`·예산·스코프·HITL `ApprovalGate`·`ToolRateLimiter`·`ToolCircuitBreaker`·가상 스레드 타임아웃·근거 원장·시크릿 유출 차단 `OutputVerifier`·`VerifiedAgentRunner`·`AuditLogFormatter`·`JsonlFileAuditSink`·멱등 실행 코어 | 순수 Java 21 (외부 런타임 의존성 없음) |
+| `toolguard-spring-boot-starter` | Spring Boot 4 AutoConfiguration, `@GuardedTool`, `Jdbc/RedisToolExecutionStore`, `Jdbc/RedisApprovalGate`, `RedisToolRateLimiter`, `RedisToolCircuitBreaker`, `ToolGuardRetentionCleaner`, 선택적 `/actuator/toolguard` 엔드포인트, SLF4J 감사 로그, `JsonlFileAuditSink` 자동 구성, Micrometer 메트릭, 선택적 `OpenTelemetryToolExecutionListener` | Spring Boot 4.1+, JDBC/Redis/Actuator/Micrometer/OpenTelemetry (optional) |
 | `toolguard-test-fixtures` | Record/Replay(VCR) 하네스 및 정책·근거 검증 JUnit 5 단언 유틸 | JUnit 5 |
-| `samples` | 외부 MSA·LLM 없이 단독 실행 가능한 정책 번들·MCP 스키마·시크릿 차단·HITL 티켓·타임아웃·자가수정·감사로그 데모 | `toolguard-core`, `toolguard-test-fixtures` |
+| `samples` | 외부 MSA·LLM 없이 단독 실행 가능한 정책 번들·Shadow/Dry-Run·MCP 스키마·시크릿 차단·HITL 티켓·타임아웃·자가수정·JSONL/Markdown 감사로그 데모 | `toolguard-core`, `toolguard-test-fixtures` |
 | `python/` | Phase 2 Python MCP/A2A Harness SDK (`msa_toolguard`: 정책 번들·SQLite 스토어/승인 게이트·복원력·시크릿 검증·VCR·스키마 자동 생성·`python -m msa_toolguard` CLI·MCP/A2A 루프백 하네스) | 순수 Python 3.10+ 표준 라이브러리 |
 | `contracts/` | Java와 Python SDK가 공유하는 언어 중립 JSON Schema 계약(`tool-policy-v1`, `tool-policy-bundle-v1`, `evidence-record-v1`, `audit-event-v1`) 및 SHA-256 교차 검증 골든 벡터(`canonical-digest-vectors-v1.json`) | 언어 중립 |
 | `.agents/hooks/` | `toolguard-core` 순수성·시크릿 차단(`PreToolUse`) 및 `contracts/` 계약 검증(`Stop`) 훅 | 순수 Python 3 |
