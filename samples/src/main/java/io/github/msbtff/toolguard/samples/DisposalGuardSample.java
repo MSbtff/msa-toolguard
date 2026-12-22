@@ -5,10 +5,12 @@ import io.github.msbtff.toolguard.core.AgentOutput;
 import io.github.msbtff.toolguard.core.ApprovalTicket;
 import io.github.msbtff.toolguard.core.AuditTrailListener;
 import io.github.msbtff.toolguard.core.DenyRules;
+import io.github.msbtff.toolguard.core.EnforcementMode;
 import io.github.msbtff.toolguard.core.GuardrailException;
 import io.github.msbtff.toolguard.core.GuardrailViolation;
 import io.github.msbtff.toolguard.core.InMemoryApprovalGate;
 import io.github.msbtff.toolguard.core.InMemoryToolExecutionStore;
+import io.github.msbtff.toolguard.core.JsonlFileAuditSink;
 import io.github.msbtff.toolguard.core.OutputVerifier;
 import io.github.msbtff.toolguard.core.ToolExecutionOutcome;
 import io.github.msbtff.toolguard.core.ToolPolicy;
@@ -17,6 +19,7 @@ import io.github.msbtff.toolguard.core.ToolSchemaExporter;
 import io.github.msbtff.toolguard.core.ToolSession;
 import io.github.msbtff.toolguard.core.VerifiedAgentRunner;
 import io.github.msbtff.toolguard.core.VerifiedRunResult;
+import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Duration;
 import java.util.List;
@@ -26,10 +29,11 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Standalone runnable sample demonstrating validated ToolPolicyBundle round-tripping,
- * declarative DenyRules, MCP tool schema auto-export, sliding-window rate limiting and
- * 3-state circuit breaking, EvidenceLedger + OutputVerifier secret-leak auto-repair,
- * HITL ApprovalTicket workflow, Java 21 virtual-thread execution timeout -> PENDING recovery,
- * idempotent replay, and redacted Markdown audit reporting without external infrastructure.
+ * declarative DenyRules, Shadow / Dry-Run gradual rollout auditing, MCP tool schema auto-export,
+ * sliding-window rate limiting and 3-state circuit breaking, EvidenceLedger + OutputVerifier
+ * secret-leak auto-repair, HITL ApprovalTicket workflow, Java 21 virtual-thread execution
+ * timeout -> PENDING recovery, idempotent replay, optional JsonlFileAuditSink streaming,
+ * and redacted Markdown audit reporting without external infrastructure.
  */
 public final class DisposalGuardSample {
 
@@ -42,10 +46,26 @@ public final class DisposalGuardSample {
         ToolExecutionOutcome retryPending,
         ToolExecutionOutcome retryCompleted,
         ToolExecutionOutcome retryReplayed,
+        int shadowViolationsObserved,
         String auditMarkdown
     ) {}
 
     public static SampleReport runDemo() {
+        return runDemo(null);
+    }
+
+    public static SampleReport runDemo(Path auditJsonlPath) {
+        JsonlFileAuditSink fileSink = auditJsonlPath == null ? null : new JsonlFileAuditSink(auditJsonlPath);
+        try {
+            return executeDemo(fileSink);
+        } finally {
+            if (fileSink != null) {
+                fileSink.close();
+            }
+        }
+    }
+
+    private static SampleReport executeDemo(JsonlFileAuditSink fileSink) {
         AuditTrailListener auditTrail = new AuditTrailListener();
         InMemoryToolExecutionStore store = new InMemoryToolExecutionStore();
         InMemoryApprovalGate approvalGate = new InMemoryApprovalGate(
@@ -99,9 +119,12 @@ public final class DisposalGuardSample {
             .scopeKey("sample-account-7")
             .executionStore(store)
             .approvalGate(approvalGate)
-            .listener(auditTrail)
+            .addListener(auditTrail)
             .bindParameter("accountId", 7L)
             .bindParameter("disposalId", "disp-sample-001");
+        if (fileSink != null) {
+            sessionBuilder.addListener(fileSink);
+        }
 
         bundle.registerAll(sessionBuilder, Map.of(
             "get_disposal", args -> ToolExecutionOutcome.completed(Map.of(
@@ -177,6 +200,28 @@ public final class DisposalGuardSample {
         ToolExecutionOutcome completed = session.execute("retry_disposal", Map.of("mode", "safe"), "req-sample-1");
         ToolExecutionOutcome replayed = session.execute("retry_disposal", Map.of("mode", "safe"), "req-sample-1");
 
+        AuditTrailListener shadowTrail = new AuditTrailListener();
+        ToolSession.Builder shadowBuilder = ToolSession.builder()
+            .sessionId("sample-shadow-session")
+            .scopeKey("sample-account-7-shadow")
+            .maxAccessLevel(AccessLevel.MUTATING)
+            .enforcementMode(EnforcementMode.SHADOW)
+            .addListener(shadowTrail)
+            .bindParameter("accountId", 7L)
+            .bindParameter("disposalId", "disp-sample-001")
+            .registerTool(retryPolicy, args -> ToolExecutionOutcome.completed(Map.of("dryRun", true)));
+        if (fileSink != null) {
+            shadowBuilder.addListener(fileSink);
+        }
+        shadowBuilder.build().execute("retry_disposal", Map.of("mode", "safe"), "req-shadow-1");
+        int shadowViolations = (int) shadowTrail.entries().stream().filter(e -> e.event().shadowed()).count();
+
+        if (fileSink != null) {
+            for (var record : session.evidenceLedger().all()) {
+                fileSink.writeEvidence(record);
+            }
+        }
+
         String markdown = auditTrail.toMarkdown(
             session.sessionId(),
             session.evidenceLedger(),
@@ -191,6 +236,7 @@ public final class DisposalGuardSample {
             pending,
             completed,
             replayed,
+            shadowViolations,
             markdown
         );
     }
