@@ -322,12 +322,14 @@ Java `ToolTranscriptRecorder`와 Python `msa_toolguard.ToolTranscriptRecorder` �
 
 ### 7. 운영 CLI (`python -m msa_toolguard`) & Spring Boot Actuator (`/actuator/toolguard`)
 
-- **Python CLI**: CI 정책 검증·다이제스트 산출·도구 스키마 생성·SQLite HITL 승인 티켓 운영을 지원합니다.
+- **Python CLI**: CI 정책 검증·다이제스트 산출·도구 스키마 생성·JSONL 감사 로그 검증/섀도 위반 요약·SQLite HITL 승인 티켓 운영을 지원합니다.
 
 ```bash
 PYTHONPATH=python/src python3 -m msa_toolguard validate policies.json --json
 PYTHONPATH=python/src python3 -m msa_toolguard digest policies.json
 PYTHONPATH=python/src python3 -m msa_toolguard export-schema policies.json --format mcp --pretty
+PYTHONPATH=python/src python3 -m msa_toolguard audit verify logs/toolguard-audit.jsonl --check-secrets
+PYTHONPATH=python/src python3 -m msa_toolguard audit summary logs/toolguard-audit.jsonl --format markdown --fail-on-shadow
 PYTHONPATH=python/src python3 -m msa_toolguard approvals list --db toolguard_approvals.db
 PYTHONPATH=python/src python3 -m msa_toolguard approvals approve <approval-id> --db toolguard_approvals.db --approver ops-lead --ttl-seconds 300
 ```
