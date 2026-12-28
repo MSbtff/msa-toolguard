@@ -5,14 +5,18 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.github.msbtff.toolguard.core.AccessLevel;
+import io.github.msbtff.toolguard.core.EnforcementMode;
 import io.github.msbtff.toolguard.core.GuardrailException;
 import io.github.msbtff.toolguard.core.InMemoryApprovalGate;
+import io.github.msbtff.toolguard.core.ToolExecutionEvent;
 import io.github.msbtff.toolguard.core.ToolExecutionOutcome;
 import io.github.msbtff.toolguard.core.ToolExecutionStatus;
 import io.github.msbtff.toolguard.core.ToolSession;
 import io.github.msbtff.toolguard.core.ViolationCode;
 import java.io.IOException;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -99,6 +103,30 @@ class AnnotatedToolBinderUnitTest {
                 throw new IllegalStateException("downstream unavailable");
             }
             return ToolExecutionOutcome.completed(Map.of("ok", true));
+        }
+
+        @GuardedTool(
+            name = "canary_shadow_tool",
+            accessLevel = AccessLevel.MUTATING,
+            maxCalls = 5,
+            boundParameters = {"accountId"},
+            requireApproval = true,
+            forbidKeys = {"secret"},
+            enforcementMode = ToolEnforcementMode.SHADOW
+        )
+        public ToolExecutionOutcome canaryShadowTool(Map<String, Object> args) {
+            return ToolExecutionOutcome.completed(Map.of("canary", true, "accountId", args.get("accountId")));
+        }
+
+        @GuardedTool(
+            name = "strict_enforced_tool",
+            accessLevel = AccessLevel.MUTATING,
+            maxCalls = 5,
+            requireApproval = true,
+            enforcementMode = ToolEnforcementMode.ENFORCE
+        )
+        public ToolExecutionOutcome strictEnforcedTool(Map<String, Object> args) {
+            return ToolExecutionOutcome.completed(Map.of("strict", true));
         }
     }
 
@@ -285,5 +313,72 @@ class AnnotatedToolBinderUnitTest {
             () -> cbSession.execute("resilient_lookup", Map.of())
         );
         assertEquals(ViolationCode.CIRCUIT_OPEN, circuitOpen.violation().code());
+    }
+
+    @Test
+    void bindsPerToolEnforcementModeOverridesForShadowAndEnforceSessions() {
+        List<ToolExecutionEvent> enforceEvents = new ArrayList<>();
+        ToolSession.Builder enforceBuilder = ToolSession.builder()
+            .scopeKey("acct-ann-mode-1")
+            .maxAccessLevel(AccessLevel.MUTATING)
+            .enforcementMode(EnforcementMode.ENFORCE)
+            .bindParameter("accountId", 7L)
+            .listener(enforceEvents::add);
+        AnnotatedToolBinder.registerAll(enforceBuilder, new DeclarativeTools());
+        ToolSession enforceSession = enforceBuilder.build();
+
+        assertEquals(EnforcementMode.ENFORCE, enforceSession.effectiveEnforcementMode("search_disposals"));
+        assertEquals(EnforcementMode.SHADOW, enforceSession.effectiveEnforcementMode("canary_shadow_tool"));
+        assertEquals(EnforcementMode.ENFORCE, enforceSession.effectiveEnforcementMode("strict_enforced_tool"));
+
+        ToolExecutionOutcome canaryOk = enforceSession.execute(
+            "canary_shadow_tool",
+            Map.of("secret", "hidden"),
+            "req-canary-1"
+        );
+        assertEquals(ToolExecutionStatus.COMPLETED, canaryOk.status());
+        assertTrue(enforceEvents.stream().anyMatch(
+            e -> e.toolName().equals("canary_shadow_tool")
+                && e.shadowed()
+                && e.violationCode() == ViolationCode.POLICY_DENIED
+        ));
+        assertTrue(enforceEvents.stream().anyMatch(
+            e -> e.toolName().equals("canary_shadow_tool")
+                && e.shadowed()
+                && e.violationCode() == ViolationCode.APPROVAL_REQUIRED
+        ));
+
+        GuardrailException canaryScope = assertThrows(
+            GuardrailException.class,
+            () -> enforceSession.execute("canary_shadow_tool", Map.of("accountId", 99L), "req-canary-2")
+        );
+        assertEquals(ViolationCode.SCOPE_VIOLATION, canaryScope.violation().code());
+
+        List<ToolExecutionEvent> shadowEvents = new ArrayList<>();
+        ToolSession.Builder shadowBuilder = ToolSession.builder()
+            .scopeKey("acct-ann-mode-2")
+            .maxAccessLevel(AccessLevel.MUTATING)
+            .enforcementMode(EnforcementMode.SHADOW)
+            .bindParameter("accountId", 7L)
+            .listener(shadowEvents::add);
+        AnnotatedToolBinder.registerAll(shadowBuilder, new DeclarativeTools());
+        ToolSession shadowSession = shadowBuilder.build();
+
+        assertEquals(EnforcementMode.SHADOW, shadowSession.effectiveEnforcementMode("approved_slow_write"));
+        assertEquals(EnforcementMode.ENFORCE, shadowSession.effectiveEnforcementMode("strict_enforced_tool"));
+
+        ToolExecutionOutcome inheritedShadow = shadowSession.execute("approved_slow_write", Map.of(), "req-sh-1");
+        assertEquals(ToolExecutionStatus.COMPLETED, inheritedShadow.status());
+        assertTrue(shadowEvents.stream().anyMatch(
+            e -> e.toolName().equals("approved_slow_write")
+                && e.shadowed()
+                && e.violationCode() == ViolationCode.APPROVAL_REQUIRED
+        ));
+
+        GuardrailException strictBlocked = assertThrows(
+            GuardrailException.class,
+            () -> shadowSession.execute("strict_enforced_tool", Map.of(), "req-sh-2")
+        );
+        assertEquals(ViolationCode.APPROVAL_REQUIRED, strictBlocked.violation().code());
     }
 }

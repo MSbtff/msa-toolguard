@@ -86,6 +86,19 @@ public final class ToolSession {
         return enforcementMode;
     }
 
+    /**
+     * Resolves the effective enforcement mode for a registered tool, applying any per-tool override
+     * on top of this session's default {@link #enforcementMode()}.
+     */
+    public EnforcementMode effectiveEnforcementMode(String toolName) {
+        Objects.requireNonNull(toolName, "toolName");
+        RegisteredTool registered = tools.get(toolName);
+        if (registered == null) {
+            throw new IllegalArgumentException("Tool '" + toolName + "' is not registered in this session");
+        }
+        return registered.policy().effectiveEnforcementMode(enforcementMode);
+    }
+
     public List<ToolPolicy> registeredPolicies() {
         List<ToolPolicy> result = new ArrayList<>(tools.size());
         for (RegisteredTool registered : tools.values()) {
@@ -139,7 +152,7 @@ public final class ToolSession {
 
             for (String requiredTool : policy.requires()) {
                 if (!evidenceLedger.hasCompletedTool(requiredTool)) {
-                    if (isShadowMode()) {
+                    if (isShadowMode(policy)) {
                         emitShadowViolation(safeToolName, ViolationCode.PREREQUISITE_NOT_MET, startNanos);
                     } else {
                         throw deny(ViolationCode.PREREQUISITE_NOT_MET, safeToolName,
@@ -154,7 +167,7 @@ public final class ToolSession {
             for (DenyRule denyRule : policy.denyRules()) {
                 Optional<String> reason = denyRule.denyReason(safeToolName, resolvedArgs);
                 if (reason.isPresent()) {
-                    if (isShadowMode()) {
+                    if (isShadowMode(policy)) {
                         emitShadowViolation(safeToolName, ViolationCode.POLICY_DENIED, startNanos);
                     } else {
                         throw deny(ViolationCode.POLICY_DENIED, safeToolName, reason.get(),
@@ -191,7 +204,7 @@ public final class ToolSession {
                     circuitAcquired = acquireCircuitPermission(activePolicy, startNanos);
                     enforceRateLimit(activePolicy, startNanos);
                     if (needsApproval) {
-                        enforceApproval(safeToolName, normalizedRequestId, payloadDigest, resolvedArgs, startNanos);
+                        enforceApproval(activePolicy, normalizedRequestId, payloadDigest, resolvedArgs, startNanos);
                     }
                     outcome = executionStore.executeIdempotent(
                         scopeKey,
@@ -215,7 +228,7 @@ public final class ToolSession {
                 circuitAcquired = acquireCircuitPermission(activePolicy, startNanos);
                 enforceRateLimit(activePolicy, startNanos);
                 if (needsApproval) {
-                    enforceApproval(safeToolName, null, payloadDigest, resolvedArgs, startNanos);
+                    enforceApproval(activePolicy, null, payloadDigest, resolvedArgs, startNanos);
                 }
                 outcome = invokeAndRecord(activePolicy, registered.handler(), resolvedArgs, null);
                 boolean wasCircuitAcquired = circuitAcquired;
@@ -293,7 +306,7 @@ public final class ToolSession {
             "rateLimiter returned null Decision"
         );
         if (!decision.allowed()) {
-            if (isShadowMode()) {
+            if (isShadowMode(policy)) {
                 emitShadowViolation(policy.name(), ViolationCode.RATE_LIMITED, startNanos);
                 return;
             }
@@ -318,7 +331,7 @@ public final class ToolSession {
             "circuitBreaker returned null Decision"
         );
         if (!decision.allowed()) {
-            if (isShadowMode()) {
+            if (isShadowMode(policy)) {
                 emitShadowViolation(policy.name(), ViolationCode.CIRCUIT_OPEN, startNanos);
                 return false;
             }
@@ -351,12 +364,13 @@ public final class ToolSession {
     }
 
     private void enforceApproval(
-        String safeToolName,
+        ToolPolicy policy,
         String normalizedRequestId,
         String payloadDigest,
         Map<String, Object> resolvedArgs,
         long startNanos
     ) {
+        String safeToolName = policy.name();
         ApprovalDecision decision = Objects.requireNonNull(
             approvalGate.check(new ApprovalRequest(
                 sessionId,
@@ -369,7 +383,7 @@ public final class ToolSession {
             "approvalGate returned null ApprovalDecision"
         );
         if (!decision.approved()) {
-            if (isShadowMode()) {
+            if (isShadowMode(policy)) {
                 emitShadowViolation(safeToolName, ViolationCode.APPROVAL_REQUIRED, startNanos);
                 return;
             }
@@ -546,7 +560,7 @@ public final class ToolSession {
             trimmed = null;
         }
         if (policy.requireIdempotencyKey() && trimmed == null) {
-            if (isShadowMode()) {
+            if (isShadowMode(policy)) {
                 emitShadowViolation(policy.name(), ViolationCode.MISSING_IDEMPOTENCY_KEY, startNanos);
                 return null;
             }
@@ -559,8 +573,9 @@ public final class ToolSession {
 
     private synchronized boolean checkAndIncrementBudgets(ToolPolicy policy) {
         boolean shadowExceeded = false;
+        boolean shadow = isShadowMode(policy);
         if (totalCalls.get() >= maxTotalCalls) {
-            if (!isShadowMode()) {
+            if (!shadow) {
                 throw deny(ViolationCode.CALL_BUDGET_EXCEEDED, policy.name(),
                     "Session total tool call budget (" + maxTotalCalls + ") exceeded",
                     "Stop calling additional tools and produce a final report with the collected evidence.");
@@ -569,7 +584,7 @@ public final class ToolSession {
         }
         AtomicInteger perTool = toolCalls.computeIfAbsent(policy.name(), k -> new AtomicInteger(0));
         if (perTool.get() >= policy.maxCalls()) {
-            if (!isShadowMode()) {
+            if (!shadow) {
                 throw deny(ViolationCode.CALL_BUDGET_EXCEEDED, policy.name(),
                     "Tool '" + policy.name() + "' call budget (" + policy.maxCalls() + ") exceeded",
                     "Do not invoke '" + policy.name() + "' again in this session.");
@@ -581,8 +596,8 @@ public final class ToolSession {
         return shadowExceeded;
     }
 
-    private boolean isShadowMode() {
-        return enforcementMode == EnforcementMode.SHADOW;
+    private boolean isShadowMode(ToolPolicy policy) {
+        return policy.effectiveEnforcementMode(enforcementMode) == EnforcementMode.SHADOW;
     }
 
     private void emitShadowViolation(String toolName, ViolationCode code, long startNanos) {

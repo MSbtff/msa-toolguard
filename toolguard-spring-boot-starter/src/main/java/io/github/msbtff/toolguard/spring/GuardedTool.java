@@ -58,4 +58,10 @@ public @interface GuardedTool {
 
     /** Cooldown duration in milliseconds before transitioning from OPEN to HALF_OPEN ({@code 0} disables circuit breaking). */
     long circuitBreakerOpenDurationMs() default 0;
+
+    /**
+     * Controls whether this tool inherits the session enforcement mode ({@link ToolEnforcementMode#INHERIT})
+     * or explicitly overrides it to {@link ToolEnforcementMode#ENFORCE} or {@link ToolEnforcementMode#SHADOW}.
+     */
+    ToolEnforcementMode enforcementMode() default ToolEnforcementMode.INHERIT;
 }

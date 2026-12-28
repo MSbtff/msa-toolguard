@@ -8,8 +8,9 @@ Java `toolguard-core` 및 `contracts/*.schema.json` · `contracts/canonical-dige
   - `READ_ONLY`/`MUTATING` 등급, 호출 예산(차단 시 예산 롤백), 선행 도구(`requires`), 호스트 고정 파라미터(`bound_parameters`)
   - 4종 계약 직렬화 가능 선언적 규칙(`ForbidKeysRule` / `AllowedKeysRule` / `IntegerRangeRule` / `ForbidValuePatternRule`, 중첩 객체·배열 재귀 검사 및 대소문자 무시 금지 키 지원)
   - `ToolPolicyBundle` (`contracts/tool-policy-bundle-v1.schema.json`): 복수 도구 정책·세션 기본값(`SessionDefaults`, `enforcement_mode` 포함) JSON 파일 `load`/`save`, 중복 도구·미존재 `requires`·DAG 순환·미정의 필드 검증, Java와 바이트 동일한 `canonical_digest()`, `register_all()` / `create_session()` 일괄 구성
-- **Shadow / Dry-Run Gradual Rollout Mode (`EnforcementMode.ENFORCE` / `EnforcementMode.SHADOW`)**:
-  - `EnforcementMode.SHADOW`에서는 정책·운영 위반 7종(`PREREQUISITE_NOT_MET`, `POLICY_DENIED`, `MISSING_IDEMPOTENCY_KEY`, `CALL_BUDGET_EXCEEDED`, `CIRCUIT_OPEN`, `RATE_LIMITED`, `APPROVAL_REQUIRED`)을 실행 차단 없이 `shadowed=True` 감사 이벤트로 기록하며(리스너 예외 격리), 핵심 격리·무결성 경계 5종(`UNREGISTERED_TOOL`, `ACCESS_DENIED`, `SCOPE_VIOLATION`, `IDEMPOTENCY_CONFLICT`, `SESSION_TIMEOUT`)은 항상 fail-closed 차단 유지
+- **Shadow / Dry-Run Gradual Rollout Mode (`EnforcementMode.ENFORCE` / `EnforcementMode.SHADOW`, Per-Tool Override)**:
+  - 세션 기본 `enforcement_mode` 외에 개별 `ToolPolicy(enforcement_mode=EnforcementMode.SHADOW | EnforcementMode.ENFORCE)`로 도구별 오버라이드를 지정할 수 있습니다(`None`이면 세션 기본값 상속 및 JSON 생략으로 기존 번들 SHA-256 호환 유지). `session.effective_enforcement_mode(tool_name)`으로 실효 모드를 조회합니다.
+  - 실효 모드가 `SHADOW`인 도구에서는 정책·운영 위반 7종(`PREREQUISITE_NOT_MET`, `POLICY_DENIED`, `MISSING_IDEMPOTENCY_KEY`, `CALL_BUDGET_EXCEEDED`, `CIRCUIT_OPEN`, `RATE_LIMITED`, `APPROVAL_REQUIRED`)을 실행 차단 없이 `shadowed=True` 감사 이벤트로 기록하며(리스너 예외 격리), 핵심 격리·무결성 경계 5종(`UNREGISTERED_TOOL`, `ACCESS_DENIED`, `SCOPE_VIOLATION`, `IDEMPOTENCY_CONFLICT`, `SESSION_TIMEOUT`)은 항상 fail-closed 차단 유지
 - **Idempotent Execution Stores (`InMemoryToolExecutionStore`, `SQLiteToolExecutionStore`)**:
   - `requestId` 멱등성·충돌 감지(`IDEMPOTENCY_CONFLICT`), 재시작/새 세션 리플레이 시 `EvidenceLedger` 자동 동기화, `find_replayed_outcome()`을 통한 완료 결과 재실행·재승인 우회, `UncertainExecutionError` 시 `PENDING` 유지
   - `InMemoryToolExecutionStore`: 256-stripe 락 + 충돌 없는 튜플 키 + `max_entries`/`entry_ttl_seconds` 기반 LRU/TTL 축출
