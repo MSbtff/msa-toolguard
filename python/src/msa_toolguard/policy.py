@@ -35,6 +35,7 @@ _POLICY_KEYS = frozenset(
         "rateLimitWindowMs",
         "circuitBreakerFailureThreshold",
         "circuitBreakerOpenDurationMs",
+        "enforcementMode",
     }
 )
 
@@ -319,6 +320,7 @@ class ToolPolicy:
     execution_timeout_ms: int | None = None
     rate_limit: RateLimitPolicy | None = None
     circuit_breaker: CircuitBreakerPolicy | None = None
+    enforcement_mode: EnforcementMode | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not self.name or not TOOL_NAME_RE.fullmatch(self.name):
@@ -338,8 +340,15 @@ class ToolPolicy:
             type(self.execution_timeout_ms) is not int or self.execution_timeout_ms < 1
         ):
             raise ValueError("execution_timeout_ms must be an integer >= 1")
+        if self.enforcement_mode is not None and not isinstance(self.enforcement_mode, EnforcementMode):
+            raise ValueError("enforcement_mode must be an EnforcementMode or None")
         if self.require_idempotency_key is None:
             object.__setattr__(self, "require_idempotency_key", self.access_level == AccessLevel.MUTATING)
+
+    def effective_enforcement_mode(self, session_default: EnforcementMode) -> EnforcementMode:
+        if not isinstance(session_default, EnforcementMode):
+            raise ValueError("session_default must be an EnforcementMode")
+        return self.enforcement_mode if self.enforcement_mode is not None else session_default
 
     def requires_approval_for(self, resolved_args: dict[str, Any]) -> bool:
         return bool(self.require_approval) or (
@@ -355,7 +364,7 @@ class ToolPolicy:
                     "use declarative rule helpers for contract serialization"
                 )
             serialized_rules.append(rule.to_contract_dict())
-        return {
+        result: dict[str, Any] = {
             "name": self.name,
             "accessLevel": self.access_level.value,
             "maxCalls": self.max_calls,
@@ -375,6 +384,9 @@ class ToolPolicy:
                 None if self.circuit_breaker is None else self.circuit_breaker.open_duration_ms
             ),
         }
+        if self.enforcement_mode is not None:
+            result["enforcementMode"] = self.enforcement_mode.value
+        return result
 
     def to_contract_json(self) -> str:
         return canonical_json(self.to_contract_dict())
@@ -415,6 +427,12 @@ class ToolPolicy:
                 "circuitBreakerFailureThreshold and circuitBreakerOpenDurationMs must either both be set or both be null"
             )
         circuit_breaker = None if cb_thr is None else CircuitBreakerPolicy(failure_threshold=cb_thr, open_duration_ms=cb_open)
+        raw_mode = payload.get("enforcementMode")
+        enforcement_mode = None
+        if raw_mode is not None:
+            if not isinstance(raw_mode, str) or not raw_mode.strip():
+                raise ValueError("Field 'enforcementMode' must be a string")
+            enforcement_mode = EnforcementMode(raw_mode)
         return cls(
             name=raw_name,
             access_level=AccessLevel(raw_level),
@@ -428,6 +446,7 @@ class ToolPolicy:
             execution_timeout_ms=payload.get("executionTimeoutMs"),
             rate_limit=rate_limit,
             circuit_breaker=circuit_breaker,
+            enforcement_mode=enforcement_mode,
         )
 
     @classmethod

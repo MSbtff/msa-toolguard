@@ -51,8 +51,9 @@ LLM은 확률적 추론에 기반하므로 시스템 프롬프트만으로는 �
   - 복수 도구 정책과 세션 기본값(`maxAccessLevel`, `maxTotalCalls`, `sessionTimeoutMs`, `enforcementMode`)을 단일 JSON 파일로 외부화하여 Java와 Python이 바이트 단위로 동일한 정규화 SHA-256 다이제스트(`toCanonicalDigest()` / `canonical_digest()`)로 공유
   - 로드 시점에 중복 도구명·미존재 `requires` 대상·DAG 순환 의존성(3-color DFS)·미정의 오타 필드를 즉시 검증하고, Spring Boot에서는 `toolguard.policy-bundle-location`으로 기동 시 자동 로딩
 - **Shadow / Dry-Run 점진 적용 감사 모드 (`EnforcementMode`: `ENFORCE` | `SHADOW`)**:
-  - 신규 정책을 프로덕션에 단계적으로 도입할 때 `EnforcementMode.SHADOW`를 지정하면 정책·운영 위반 7종(`PREREQUISITE_NOT_MET`, `POLICY_DENIED`, `MISSING_IDEMPOTENCY_KEY`, `CALL_BUDGET_EXCEEDED`, `CIRCUIT_OPEN`, `RATE_LIMITED`, `APPROVAL_REQUIRED`)을 실행 차단 대신 `shadowed=true` 감사 이벤트·`toolguard.tool.shadow_violations` 전용 메트릭·`toolguard.shadow.*` OTel 스팬으로 기록하고 실행을 진행 (리스너 오류가 실트래픽을 깨뜨리지 않도록 격리)
-  - 핵심 격리·무결성 경계 5종(`UNREGISTERED_TOOL`, `ACCESS_DENIED`, `SCOPE_VIOLATION`, `IDEMPOTENCY_CONFLICT`, `SESSION_TIMEOUT`)은 `SHADOW` 모드에서도 항상 fail-closed 차단 유지
+  - 신규 정책을 프로덕션에 단계적으로 도입할 때 세션 기본값(`EnforcementMode.SHADOW`)뿐 아니라 개별 `ToolPolicy.enforcementMode` / `@GuardedTool(enforcementMode = ToolEnforcementMode.SHADOW | ENFORCE)`로 **도구별 오버라이드**를 지정할 수 있습니다. 기존 도구는 `ENFORCE`로 유지하면서 신규 도구만 `SHADOW` 카나리 배포하거나, 반대로 `SHADOW` 세션에서 고위험 `MUTATING` 도구만 `ENFORCE`로 고정할 수 있습니다(`null`/`INHERIT` 시 세션 기본값 상속, JSON 계약 생략으로 기존 번들 SHA-256 호환 유지).
+  - 정책·운영 위반 7종(`PREREQUISITE_NOT_MET`, `POLICY_DENIED`, `MISSING_IDEMPOTENCY_KEY`, `CALL_BUDGET_EXCEEDED`, `CIRCUIT_OPEN`, `RATE_LIMITED`, `APPROVAL_REQUIRED`)은 실행 차단 대신 `shadowed=true` 감사 이벤트·`toolguard.tool.shadow_violations` 전용 메트릭·`toolguard.shadow.*` OTel 스팬으로 기록하고 실행을 진행합니다(리스너 오류가 실트래픽을 깨뜨리지 않도록 격리).
+  - 핵심 격리·무결성 경계 5종(`UNREGISTERED_TOOL`, `ACCESS_DENIED`, `SCOPE_VIOLATION`, `IDEMPOTENCY_CONFLICT`, `SESSION_TIMEOUT`)은 세션/도구 `SHADOW` 모드에서도 항상 fail-closed 차단 유지
 - **슬라이딩 윈도우 레이트 리미터 (`ToolRateLimiter` → `RATE_LIMITED`)**:
   - `(scopeKey, toolName)`별 `maxCalls` / `window` 슬라이딩 윈도우 로그 제한
   - `InMemoryToolRateLimiter`(유계 LRU) 및 `RedisToolRateLimiter`(단일 키 Sorted Set + Lua 원자 스크립트, Redis Cluster 호환) 제공
@@ -189,7 +190,7 @@ toolguard:
 
 ### 3. `@GuardedTool` 등록, 복원력·승인·세션 실행
 
-도구 메서드에 `@GuardedTool`을 선언하면 스코프 바인딩, 금지/허용 키, 멱등성, 승인, 타임아웃, 레이트 리밋, 서킷 브레이커를 선언적으로 적용할 수 있습니다.
+도구 메서드에 `@GuardedTool`을 선언하면 스코프 바인딩, 금지/허용 키, 멱등성, 승인, 타임아웃, 레이트 리밋, 서킷 브레이커, 도구별 `enforcementMode`(`INHERIT` | `ENFORCE` | `SHADOW`) 오버라이드를 선언적으로 적용할 수 있습니다.
 
 ```java
 @Component

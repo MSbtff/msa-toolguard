@@ -2,6 +2,7 @@ package io.github.msbtff.toolguard.core;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -310,6 +311,337 @@ class ShadowEnforcementModeTest {
             "bundleVersion", 1,
             "defaults", Map.of("enforcementMode", "INVALID"),
             "policies", List.of(refund.toContractMap())
+        )));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void perToolEnforcementModeOverridesSessionDefaultInBothDirectionsAndPreservesCriticalBoundaries()
+        throws IOException {
+        Map<String, Object> policySchema = CanonicalJson.parseObject(
+            Files.readString(locateContractsDir().resolve("tool-policy-v1.schema.json"))
+        );
+        Map<String, Object> policyProps = (Map<String, Object>) policySchema.get("properties");
+        assertTrue(policyProps.containsKey("enforcementMode"));
+
+        ToolPolicy legacyThirteenArg = new ToolPolicy(
+            "legacy_tool",
+            AccessLevel.READ_ONLY,
+            2,
+            Set.of(),
+            Set.of(),
+            false,
+            "E",
+            List.of(),
+            false,
+            null,
+            null,
+            null,
+            null
+        );
+        assertNull(legacyThirteenArg.enforcementMode());
+        assertFalse(legacyThirteenArg.toContractMap().containsKey("enforcementMode"));
+        assertEquals(EnforcementMode.SHADOW, legacyThirteenArg.effectiveEnforcementMode(EnforcementMode.SHADOW));
+        assertEquals(EnforcementMode.ENFORCE, legacyThirteenArg.effectiveEnforcementMode(EnforcementMode.ENFORCE));
+
+        MutableClock clock = new MutableClock(Instant.parse("2026-12-28T09:00:00Z"));
+        InMemoryToolCircuitBreaker breaker = new InMemoryToolCircuitBreaker(clock);
+        InMemoryToolRateLimiter rateLimiter = new InMemoryToolRateLimiter(clock);
+        InMemoryApprovalGate approvalGate = InMemoryApprovalGate.withAutoPendingTickets(Duration.ofMinutes(5));
+        CircuitBreakerPolicy cbPolicy = new CircuitBreakerPolicy(1, Duration.ofMinutes(1));
+        RateLimitPolicy rlPolicy = new RateLimitPolicy(1, Duration.ofMinutes(1));
+
+        breaker.recordFailure("acct-canary", "canary_write", cbPolicy);
+        assertTrue(rateLimiter.tryAcquire("acct-canary", "canary_write", rlPolicy).allowed());
+
+        ToolPolicy enforcedRead = ToolPolicy.builder("stable_read")
+            .accessLevel(AccessLevel.READ_ONLY)
+            .maxCalls(1)
+            .boundParameters("tenantId")
+            .denyRule(DenyRules.integerRange("limit", 1, 10))
+            .build();
+        ToolPolicy canaryWrite = ToolPolicy.builder("canary_write")
+            .accessLevel(AccessLevel.MUTATING)
+            .maxCalls(1)
+            .requires("stable_read")
+            .boundParameters("tenantId")
+            .requireIdempotencyKey(true)
+            .requireApproval(true)
+            .rateLimit(rlPolicy)
+            .circuitBreaker(cbPolicy)
+            .denyRule(DenyRules.integerRange("amount", 1, 100))
+            .enforcementMode(EnforcementMode.SHADOW)
+            .build();
+
+        List<ToolExecutionEvent> enforceSessionEvents = new ArrayList<>();
+        ToolSession enforceSession = ToolSession.builder()
+            .sessionId("sess-enforce-with-canary")
+            .scopeKey("acct-canary")
+            .maxAccessLevel(AccessLevel.MUTATING)
+            .enforcementMode(EnforcementMode.ENFORCE)
+            .maxTotalCalls(1)
+            .sessionTimeout(Duration.ofSeconds(30))
+            .clock(clock)
+            .bindParameter("tenantId", "t-1")
+            .circuitBreaker(breaker)
+            .rateLimiter(rateLimiter)
+            .approvalGate(approvalGate)
+            .listener(enforceSessionEvents::add)
+            .registerTool(enforcedRead, args -> ToolExecutionOutcome.completed(Map.of("ok", true)))
+            .registerTool(canaryWrite, args -> ToolExecutionOutcome.completed(Map.of("amount", args.get("amount"))))
+            .build();
+
+        assertEquals(EnforcementMode.ENFORCE, enforceSession.effectiveEnforcementMode("stable_read"));
+        assertEquals(EnforcementMode.SHADOW, enforceSession.effectiveEnforcementMode("canary_write"));
+        assertThrows(IllegalArgumentException.class, () -> enforceSession.effectiveEnforcementMode("unknown"));
+
+        GuardrailException enforcedDenied = assertThrows(
+            GuardrailException.class,
+            () -> enforceSession.execute("stable_read", Map.of("limit", 99))
+        );
+        assertEquals(ViolationCode.POLICY_DENIED, enforcedDenied.violation().code());
+        assertEquals(0, enforceSession.totalCallCount());
+
+        ToolExecutionOutcome canaryFirst = enforceSession.execute("canary_write", Map.of("amount", 500));
+        assertEquals(ToolExecutionStatus.COMPLETED, canaryFirst.status());
+        assertEquals(1, enforceSession.totalCallCount());
+        List<ViolationCode> canaryShadowCodes = enforceSessionEvents.stream()
+            .filter(ToolExecutionEvent::shadowed)
+            .map(ToolExecutionEvent::violationCode)
+            .toList();
+        assertEquals(
+            List.of(
+                ViolationCode.PREREQUISITE_NOT_MET,
+                ViolationCode.POLICY_DENIED,
+                ViolationCode.MISSING_IDEMPOTENCY_KEY,
+                ViolationCode.CIRCUIT_OPEN,
+                ViolationCode.RATE_LIMITED,
+                ViolationCode.APPROVAL_REQUIRED
+            ),
+            canaryShadowCodes
+        );
+
+        ToolExecutionOutcome canarySecond = enforceSession.execute("canary_write", Map.of("amount", 50), "req-c-1");
+        assertEquals(ToolExecutionStatus.COMPLETED, canarySecond.status());
+        assertTrue(
+            enforceSessionEvents.stream().anyMatch(
+                e -> e.shadowed() && e.violationCode() == ViolationCode.CALL_BUDGET_EXCEEDED
+            )
+        );
+
+        GuardrailException enforcedBudget = assertThrows(
+            GuardrailException.class,
+            () -> enforceSession.execute("stable_read", Map.of("limit", 1))
+        );
+        assertEquals(ViolationCode.CALL_BUDGET_EXCEEDED, enforcedBudget.violation().code());
+
+        GuardrailException canaryScope = assertThrows(
+            GuardrailException.class,
+            () -> enforceSession.execute("canary_write", Map.of("tenantId", "t-other", "amount", 10), "req-c-2")
+        );
+        assertEquals(ViolationCode.SCOPE_VIOLATION, canaryScope.violation().code());
+
+        GuardrailException canaryConflict = assertThrows(
+            GuardrailException.class,
+            () -> enforceSession.execute("canary_write", Map.of("amount", 99), "req-c-1")
+        );
+        assertEquals(ViolationCode.IDEMPOTENCY_CONFLICT, canaryConflict.violation().code());
+
+        ToolSession readOnlyWithCanary = ToolSession.builder()
+            .scopeKey("acct-ro-canary")
+            .maxAccessLevel(AccessLevel.READ_ONLY)
+            .enforcementMode(EnforcementMode.ENFORCE)
+            .bindParameter("tenantId", "t-1")
+            .registerTool(canaryWrite, args -> ToolExecutionOutcome.completed(Map.of("ok", true)))
+            .build();
+        GuardrailException accessDenied = assertThrows(
+            GuardrailException.class,
+            () -> readOnlyWithCanary.execute("canary_write", Map.of("amount", 10), "req-ro-1")
+        );
+        assertEquals(ViolationCode.ACCESS_DENIED, accessDenied.violation().code());
+
+        clock.advance(Duration.ofSeconds(40));
+        GuardrailException sessionTimeout = assertThrows(
+            GuardrailException.class,
+            () -> enforceSession.execute("canary_write", Map.of("amount", 10), "req-c-after")
+        );
+        assertEquals(ViolationCode.SESSION_TIMEOUT, sessionTimeout.violation().code());
+
+        MutableClock shadowClock = new MutableClock(Instant.parse("2026-12-28T10:00:00Z"));
+        InMemoryToolCircuitBreaker shadowBreaker = new InMemoryToolCircuitBreaker(shadowClock);
+        InMemoryToolRateLimiter shadowLimiter = new InMemoryToolRateLimiter(shadowClock);
+        ToolPolicy inheritedAudit = ToolPolicy.builder("audit_read")
+            .accessLevel(AccessLevel.READ_ONLY)
+            .maxCalls(1)
+            .denyRule(DenyRules.integerRange("limit", 1, 5))
+            .build();
+        ToolPolicy strictDelete = ToolPolicy.builder("strict_delete")
+            .accessLevel(AccessLevel.MUTATING)
+            .maxCalls(1)
+            .requires("audit_read")
+            .requireIdempotencyKey(true)
+            .requireApproval(true)
+            .rateLimit(rlPolicy)
+            .circuitBreaker(cbPolicy)
+            .denyRule(DenyRules.integerRange("count", 1, 5))
+            .enforcementMode(EnforcementMode.ENFORCE)
+            .build();
+
+        List<ToolExecutionEvent> shadowSessionEvents = new ArrayList<>();
+        ToolSession shadowSession = ToolSession.builder()
+            .sessionId("sess-shadow-with-strict")
+            .scopeKey("acct-strict")
+            .maxAccessLevel(AccessLevel.MUTATING)
+            .enforcementMode(EnforcementMode.SHADOW)
+            .maxTotalCalls(1)
+            .clock(shadowClock)
+            .circuitBreaker(shadowBreaker)
+            .rateLimiter(shadowLimiter)
+            .listener(shadowSessionEvents::add)
+            .registerTool(inheritedAudit, args -> ToolExecutionOutcome.completed(Map.of("ok", true)))
+            .registerTool(strictDelete, args -> ToolExecutionOutcome.completed(Map.of("deleted", true)))
+            .build();
+
+        assertEquals(EnforcementMode.SHADOW, shadowSession.effectiveEnforcementMode("audit_read"));
+        assertEquals(EnforcementMode.ENFORCE, shadowSession.effectiveEnforcementMode("strict_delete"));
+
+        GuardrailException strictPrereq = assertThrows(
+            GuardrailException.class,
+            () -> shadowSession.execute("strict_delete", Map.of("count", 1), "req-s-1")
+        );
+        assertEquals(ViolationCode.PREREQUISITE_NOT_MET, strictPrereq.violation().code());
+
+        assertEquals(
+            ToolExecutionStatus.COMPLETED,
+            shadowSession.execute("audit_read", Map.of("limit", 99)).status()
+        );
+        assertTrue(
+            shadowSessionEvents.stream().anyMatch(
+                e -> e.toolName().equals("audit_read") && e.shadowed() && e.violationCode() == ViolationCode.POLICY_DENIED
+            )
+        );
+
+        GuardrailException strictPolicy = assertThrows(
+            GuardrailException.class,
+            () -> shadowSession.execute("strict_delete", Map.of("count", 99), "req-s-1")
+        );
+        assertEquals(ViolationCode.POLICY_DENIED, strictPolicy.violation().code());
+
+        GuardrailException strictMissingKey = assertThrows(
+            GuardrailException.class,
+            () -> shadowSession.execute("strict_delete", Map.of("count", 1))
+        );
+        assertEquals(ViolationCode.MISSING_IDEMPOTENCY_KEY, strictMissingKey.violation().code());
+
+        GuardrailException strictBudget = assertThrows(
+            GuardrailException.class,
+            () -> shadowSession.execute("strict_delete", Map.of("count", 1), "req-s-1")
+        );
+        assertEquals(ViolationCode.CALL_BUDGET_EXCEEDED, strictBudget.violation().code());
+
+        ToolSession strictResilienceSession = ToolSession.builder()
+            .scopeKey("acct-strict-res")
+            .maxAccessLevel(AccessLevel.MUTATING)
+            .enforcementMode(EnforcementMode.SHADOW)
+            .maxTotalCalls(10)
+            .clock(shadowClock)
+            .circuitBreaker(shadowBreaker)
+            .rateLimiter(shadowLimiter)
+            .registerTool(inheritedAudit, args -> ToolExecutionOutcome.completed(Map.of("ok", true)))
+            .registerTool(strictDelete, args -> ToolExecutionOutcome.completed(Map.of("deleted", true)))
+            .build();
+        strictResilienceSession.execute("audit_read", Map.of("limit", 1));
+
+        shadowBreaker.recordFailure("acct-strict-res", "strict_delete", cbPolicy);
+        GuardrailException strictCircuit = assertThrows(
+            GuardrailException.class,
+            () -> strictResilienceSession.execute("strict_delete", Map.of("count", 1), "req-r-1")
+        );
+        assertEquals(ViolationCode.CIRCUIT_OPEN, strictCircuit.violation().code());
+        assertEquals(1, strictResilienceSession.totalCallCount());
+
+        shadowClock.advance(Duration.ofMinutes(2));
+        assertTrue(shadowLimiter.tryAcquire("acct-strict-res", "strict_delete", rlPolicy).allowed());
+        GuardrailException strictRate = assertThrows(
+            GuardrailException.class,
+            () -> strictResilienceSession.execute("strict_delete", Map.of("count", 1), "req-r-1")
+        );
+        assertEquals(ViolationCode.RATE_LIMITED, strictRate.violation().code());
+        assertEquals(CircuitBreakerState.HALF_OPEN, shadowBreaker.stateOf("acct-strict-res", "strict_delete"));
+        assertEquals(1, strictResilienceSession.totalCallCount());
+
+        shadowClock.advance(Duration.ofMinutes(2));
+        GuardrailException strictApproval = assertThrows(
+            GuardrailException.class,
+            () -> strictResilienceSession.execute("strict_delete", Map.of("count", 1), "req-r-1")
+        );
+        assertEquals(ViolationCode.APPROVAL_REQUIRED, strictApproval.violation().code());
+        assertEquals(1, strictResilienceSession.totalCallCount());
+
+        ToolPolicy bundleStable = ToolPolicy.builder("stable_read")
+            .accessLevel(AccessLevel.READ_ONLY)
+            .maxCalls(5)
+            .build();
+        ToolPolicy bundleCanary = ToolPolicy.builder("canary_write")
+            .accessLevel(AccessLevel.MUTATING)
+            .maxCalls(2)
+            .requires("stable_read")
+            .requireApproval(true)
+            .enforcementMode(EnforcementMode.SHADOW)
+            .build();
+        ToolPolicy bundleStrict = ToolPolicy.builder("strict_delete")
+            .accessLevel(AccessLevel.MUTATING)
+            .maxCalls(1)
+            .requireApproval(true)
+            .enforcementMode(EnforcementMode.ENFORCE)
+            .build();
+        ToolPolicyBundle rolloutBundle = ToolPolicyBundle.of(
+            "per-tool-rollout",
+            new ToolPolicyBundle.SessionDefaults(AccessLevel.MUTATING, 10, Duration.ofSeconds(30), EnforcementMode.ENFORCE),
+            List.of(bundleStable, bundleCanary, bundleStrict)
+        );
+
+        ToolPolicyBundle roundTripped = ToolPolicyBundle.fromContractJson(rolloutBundle.toContractJson());
+        assertEquals(rolloutBundle, roundTripped);
+        assertNull(roundTripped.requirePolicy("stable_read").enforcementMode());
+        assertEquals(EnforcementMode.SHADOW, roundTripped.requirePolicy("canary_write").enforcementMode());
+        assertEquals(EnforcementMode.ENFORCE, roundTripped.requirePolicy("strict_delete").enforcementMode());
+        assertEquals(rolloutBundle.toCanonicalDigest(), roundTripped.toCanonicalDigest());
+        assertEquals(
+            "2f202067bdd6ca8409bb243dc9b3af3e4d6af679de124263c8823d004f4809f3",
+            roundTripped.toCanonicalDigest()
+        );
+        ToolSession.Builder bundleSessionBuilder = ToolSession.builder().scopeKey("acct-bundle-rollout");
+        roundTripped.registerAll(
+            bundleSessionBuilder,
+            Map.of(
+                "stable_read", args -> ToolExecutionOutcome.completed(Map.of("ok", true)),
+                "canary_write", args -> ToolExecutionOutcome.completed(Map.of("ok", true)),
+                "strict_delete", args -> ToolExecutionOutcome.completed(Map.of("ok", true))
+            )
+        );
+        ToolSession bundleSession = bundleSessionBuilder.build();
+        assertEquals(EnforcementMode.ENFORCE, bundleSession.effectiveEnforcementMode("stable_read"));
+        assertEquals(EnforcementMode.SHADOW, bundleSession.effectiveEnforcementMode("canary_write"));
+        assertEquals(EnforcementMode.ENFORCE, bundleSession.effectiveEnforcementMode("strict_delete"));
+
+        assertThrows(IllegalArgumentException.class, () -> ToolPolicy.fromContractMap(Map.of(
+            "name", "bad_mode_type",
+            "accessLevel", "READ_ONLY",
+            "maxCalls", 1,
+            "enforcementMode", 123
+        )));
+        assertThrows(IllegalArgumentException.class, () -> ToolPolicy.fromContractMap(Map.of(
+            "name", "bad_mode_blank",
+            "accessLevel", "READ_ONLY",
+            "maxCalls", 1,
+            "enforcementMode", " "
+        )));
+        assertThrows(IllegalArgumentException.class, () -> ToolPolicy.fromContractMap(Map.of(
+            "name", "bad_mode_enum",
+            "accessLevel", "READ_ONLY",
+            "maxCalls", 1,
+            "enforcementMode", "DRY_RUN"
         )));
     }
 }

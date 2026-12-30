@@ -12,6 +12,7 @@ import io.github.msbtff.toolguard.core.ApprovalGate;
 import io.github.msbtff.toolguard.core.ApprovalRequest;
 import io.github.msbtff.toolguard.core.ApprovalTicket;
 import io.github.msbtff.toolguard.core.CanonicalDigest;
+import io.github.msbtff.toolguard.core.EnforcementMode;
 import io.github.msbtff.toolguard.core.InMemoryApprovalGate;
 import io.github.msbtff.toolguard.core.InMemoryToolCircuitBreaker;
 import io.github.msbtff.toolguard.core.InMemoryToolExecutionStore;
@@ -51,7 +52,13 @@ class ToolGuardActuatorEndpointUnitTest {
         ToolPolicyBundle bundle = ToolPolicyBundle.of(
             "ops-bundle",
             null,
-            List.of(ToolPolicy.builder("refund_order").accessLevel(AccessLevel.MUTATING).requireApproval(true).build())
+            List.of(
+                ToolPolicy.builder("refund_order")
+                    .accessLevel(AccessLevel.MUTATING)
+                    .requireApproval(true)
+                    .enforcementMode(EnforcementMode.SHADOW)
+                    .build()
+            )
         );
 
         ApprovalTicket ticket1 = gate.requestApproval(
@@ -118,6 +125,8 @@ class ToolGuardActuatorEndpointUnitTest {
         Map<String, Object> bundleSection = endpoint.section("bundle");
         assertEquals(true, bundleSection.get("loaded"));
         assertEquals(bundle.toCanonicalDigest(), bundleSection.get("canonicalDigest"));
+        List<Map<String, Object>> policiesSection = (List<Map<String, Object>>) bundleSection.get("policies");
+        assertEquals("SHADOW", policiesSection.get(0).get("enforcementMode"));
         assertThrows(IllegalArgumentException.class, () -> endpoint.section("invalid"));
 
         Map<String, Object> approved = endpoint.manage("approve", ticket1.approvalId(), "ops-lead", null, null);

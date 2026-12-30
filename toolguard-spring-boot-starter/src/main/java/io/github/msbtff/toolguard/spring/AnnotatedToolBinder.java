@@ -1,6 +1,7 @@
 package io.github.msbtff.toolguard.spring;
 
 import io.github.msbtff.toolguard.core.DenyRules;
+import io.github.msbtff.toolguard.core.EnforcementMode;
 import io.github.msbtff.toolguard.core.ToolExecutionOutcome;
 import io.github.msbtff.toolguard.core.ToolHandler;
 import io.github.msbtff.toolguard.core.ToolPolicy;
@@ -89,6 +90,11 @@ public final class AnnotatedToolBinder {
                     annotation.circuitBreakerFailureThreshold(),
                     Duration.ofMillis(annotation.circuitBreakerOpenDurationMs())
                 );
+            }
+            if (annotation.enforcementMode() == ToolEnforcementMode.ENFORCE) {
+                policyBuilder.enforcementMode(EnforcementMode.ENFORCE);
+            } else if (annotation.enforcementMode() == ToolEnforcementMode.SHADOW) {
+                policyBuilder.enforcementMode(EnforcementMode.SHADOW);
             }
 
             if (annotation.idempotency() == IdempotencyMode.REQUIRED || annotation.requireIdempotencyKey()) {

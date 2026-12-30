@@ -113,6 +113,10 @@
     "circuitBreakerOpenDurationMs": {
       "type": ["integer", "null"],
       "minimum": 1
+    },
+    "enforcementMode": {
+      "type": ["string", "null"],
+      "enum": ["ENFORCE", "SHADOW", null]
     }
   }
 }

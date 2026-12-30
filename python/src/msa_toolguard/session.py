@@ -90,6 +90,12 @@ class ToolSession:
         self._listeners.append(listener)
         return self
 
+    def effective_enforcement_mode(self, tool_name: str) -> EnforcementMode:
+        registered = self._tools.get(tool_name)
+        if registered is None:
+            raise ValueError(f"Tool '{tool_name}' is not registered in this session")
+        return registered[0].effective_enforcement_mode(self.enforcement_mode)
+
     @property
     def total_call_count(self) -> int:
         with self._budget_lock:
@@ -147,7 +153,7 @@ class ToolSession:
 
             for required in policy.requires:
                 if not self.evidence_ledger.has_completed_tool(required):
-                    if self._is_shadow_mode():
+                    if self._is_shadow_mode(policy):
                         self._emit_shadow_violation(safe_name, ViolationCode.PREREQUISITE_NOT_MET, started)
                     else:
                         raise self._deny(
@@ -162,7 +168,7 @@ class ToolSession:
             for rule in policy.deny_rules:
                 reason = rule(safe_name, resolved_args)
                 if reason:
-                    if self._is_shadow_mode():
+                    if self._is_shadow_mode(policy):
                         self._emit_shadow_violation(safe_name, ViolationCode.POLICY_DENIED, started)
                     else:
                         raise self._deny(
@@ -195,7 +201,7 @@ class ToolSession:
                     circuit_acquired = self._acquire_circuit_permission(policy, started)
                     self._enforce_rate_limit(policy, started)
                     if needs_approval:
-                        self._enforce_approval(safe_name, normalized_request_id, payload_digest, resolved_args, started)
+                        self._enforce_approval(policy, normalized_request_id, payload_digest, resolved_args, started)
                     outcome = self.execution_store.execute_idempotent(
                         self.scope_key,
                         safe_name,
@@ -217,7 +223,7 @@ class ToolSession:
                 self._enforce_rate_limit(policy, started)
                 if needs_approval:
                     assert payload_digest is not None
-                    self._enforce_approval(safe_name, None, payload_digest, resolved_args, started)
+                    self._enforce_approval(policy, None, payload_digest, resolved_args, started)
                 outcome = self._invoke_and_record(policy, handler, resolved_args, None)
                 was_circuit_acquired = circuit_acquired
                 circuit_acquired = False
@@ -285,7 +291,7 @@ class ToolSession:
             return
         decision = self._rate_limiter.try_acquire(self.scope_key, policy.name, policy.rate_limit)
         if not decision.allowed:
-            if self._is_shadow_mode():
+            if self._is_shadow_mode(policy):
                 self._emit_shadow_violation(policy.name, ViolationCode.RATE_LIMITED, started)
                 return
             raise self._deny(
@@ -300,7 +306,7 @@ class ToolSession:
             return False
         decision = self._circuit_breaker.try_acquire_permission(self.scope_key, policy.name, policy.circuit_breaker)
         if not decision.allowed:
-            if self._is_shadow_mode():
+            if self._is_shadow_mode(policy):
                 self._emit_shadow_violation(policy.name, ViolationCode.CIRCUIT_OPEN, started)
                 return False
             raise self._deny(
@@ -326,12 +332,13 @@ class ToolSession:
 
     def _enforce_approval(
         self,
-        safe_name: str,
+        policy: ToolPolicy,
         normalized_request_id: str | None,
         payload_digest: str,
         resolved_args: dict[str, Any],
         started: float,
     ) -> None:
+        safe_name = policy.name
         decision = self._approval_gate.check(
             ApprovalRequest(
                 session_id=self.session_id,
@@ -343,7 +350,7 @@ class ToolSession:
             )
         )
         if not decision.approved:
-            if self._is_shadow_mode():
+            if self._is_shadow_mode(policy):
                 self._emit_shadow_violation(safe_name, ViolationCode.APPROVAL_REQUIRED, started)
                 return
             message = decision.reason or f"Tool '{safe_name}' requires explicit approval"
@@ -487,7 +494,7 @@ class ToolSession:
         if trimmed == "":
             trimmed = None
         if policy.require_idempotency_key and trimmed is None:
-            if self._is_shadow_mode():
+            if self._is_shadow_mode(policy):
                 self._emit_shadow_violation(policy.name, ViolationCode.MISSING_IDEMPOTENCY_KEY, started)
                 return None
             raise self._deny(
@@ -501,8 +508,9 @@ class ToolSession:
     def _check_and_increment_budgets(self, policy: ToolPolicy) -> bool:
         with self._budget_lock:
             shadow_exceeded = False
+            shadow = self._is_shadow_mode(policy)
             if self._total_calls >= self.max_total_calls:
-                if not self._is_shadow_mode():
+                if not shadow:
                     raise self._deny(
                         ViolationCode.CALL_BUDGET_EXCEEDED,
                         policy.name,
@@ -512,7 +520,7 @@ class ToolSession:
                 shadow_exceeded = True
             used = self._tool_calls.get(policy.name, 0)
             if used >= policy.max_calls:
-                if not self._is_shadow_mode():
+                if not shadow:
                     raise self._deny(
                         ViolationCode.CALL_BUDGET_EXCEEDED,
                         policy.name,
@@ -524,8 +532,8 @@ class ToolSession:
             self._tool_calls[policy.name] = used + 1
             return shadow_exceeded
 
-    def _is_shadow_mode(self) -> bool:
-        return self.enforcement_mode == EnforcementMode.SHADOW
+    def _is_shadow_mode(self, policy: ToolPolicy) -> bool:
+        return policy.effective_enforcement_mode(self.enforcement_mode) == EnforcementMode.SHADOW
 
     def _emit_shadow_violation(self, tool_name: str, code: ViolationCode, started: float) -> None:
         try:

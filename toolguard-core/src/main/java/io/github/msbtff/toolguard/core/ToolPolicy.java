@@ -24,7 +24,8 @@ public record ToolPolicy(
     ApprovalPredicate approvalPredicate,
     Duration executionTimeout,
     RateLimitPolicy rateLimit,
-    CircuitBreakerPolicy circuitBreaker
+    CircuitBreakerPolicy circuitBreaker,
+    EnforcementMode enforcementMode
 ) {
     private static final Pattern TOOL_NAME_PATTERN = Pattern.compile("^[a-z][a-z0-9_.-]*$");
     private static final Pattern EVIDENCE_PREFIX_PATTERN = Pattern.compile("^[A-Z]{1,4}$");
@@ -42,7 +43,8 @@ public record ToolPolicy(
         "rateLimitMaxCalls",
         "rateLimitWindowMs",
         "circuitBreakerFailureThreshold",
-        "circuitBreakerOpenDurationMs"
+        "circuitBreakerOpenDurationMs",
+        "enforcementMode"
     );
 
     public ToolPolicy {
@@ -95,12 +97,13 @@ public record ToolPolicy(
             null,
             null,
             null,
+            null,
             null
         );
     }
 
     /**
-     * Backwards-compatible 11-argument constructor defaulting rate limit and circuit breaker to null.
+     * Backwards-compatible 11-argument constructor defaulting rate limit, circuit breaker, and enforcement mode to null.
      */
     public ToolPolicy(
         String name,
@@ -128,8 +131,54 @@ public record ToolPolicy(
             approvalPredicate,
             executionTimeout,
             null,
+            null,
             null
         );
+    }
+
+    /**
+     * Backwards-compatible 13-argument constructor defaulting per-tool enforcement mode to null (inherit session default).
+     */
+    public ToolPolicy(
+        String name,
+        AccessLevel accessLevel,
+        int maxCalls,
+        Set<String> requires,
+        Set<String> boundParameters,
+        boolean requireIdempotencyKey,
+        String evidencePrefix,
+        List<DenyRule> denyRules,
+        boolean requireApproval,
+        ApprovalPredicate approvalPredicate,
+        Duration executionTimeout,
+        RateLimitPolicy rateLimit,
+        CircuitBreakerPolicy circuitBreaker
+    ) {
+        this(
+            name,
+            accessLevel,
+            maxCalls,
+            requires,
+            boundParameters,
+            requireIdempotencyKey,
+            evidencePrefix,
+            denyRules,
+            requireApproval,
+            approvalPredicate,
+            executionTimeout,
+            rateLimit,
+            circuitBreaker,
+            null
+        );
+    }
+
+    /**
+     * Resolves the effective enforcement mode for this tool, falling back to {@code sessionDefault}
+     * when no per-tool override is configured.
+     */
+    public EnforcementMode effectiveEnforcementMode(EnforcementMode sessionDefault) {
+        Objects.requireNonNull(sessionDefault, "sessionDefault");
+        return enforcementMode != null ? enforcementMode : sessionDefault;
     }
 
     public boolean requiresApprovalFor(Map<String, Object> resolvedArguments) {
@@ -170,6 +219,9 @@ public record ToolPolicy(
         map.put("rateLimitWindowMs", rateLimit == null ? null : rateLimit.window().toMillis());
         map.put("circuitBreakerFailureThreshold", circuitBreaker == null ? null : circuitBreaker.failureThreshold());
         map.put("circuitBreakerOpenDurationMs", circuitBreaker == null ? null : circuitBreaker.openDuration().toMillis());
+        if (enforcementMode != null) {
+            map.put("enforcementMode", enforcementMode.name());
+        }
         return Collections.unmodifiableMap(map);
     }
 
@@ -202,6 +254,7 @@ public record ToolPolicy(
         Duration executionTimeout = optionalPositiveDurationMs(payload, "executionTimeoutMs");
         RateLimitPolicy rateLimit = optionalRateLimit(payload);
         CircuitBreakerPolicy circuitBreaker = optionalCircuitBreaker(payload);
+        EnforcementMode enforcementMode = optionalEnforcementMode(payload);
         return new ToolPolicy(
             name,
             level,
@@ -215,7 +268,8 @@ public record ToolPolicy(
             null,
             executionTimeout,
             rateLimit,
-            circuitBreaker
+            circuitBreaker,
+            enforcementMode
         );
     }
 
@@ -274,6 +328,17 @@ public record ToolPolicy(
             );
         }
         return new CircuitBreakerPolicy(threshold, openDuration);
+    }
+
+    private static EnforcementMode optionalEnforcementMode(Map<String, Object> payload) {
+        Object value = payload.get("enforcementMode");
+        if (value == null) {
+            return null;
+        }
+        if (!(value instanceof String str) || str.isBlank()) {
+            throw new IllegalArgumentException("Field 'enforcementMode' must be a string");
+        }
+        return EnforcementMode.valueOf(str);
     }
 
     private static Set<String> normalizeNonBlankSet(Set<String> input, String fieldName) {
@@ -390,6 +455,7 @@ public record ToolPolicy(
         private Duration executionTimeout;
         private RateLimitPolicy rateLimit;
         private CircuitBreakerPolicy circuitBreaker;
+        private EnforcementMode enforcementMode;
 
         private Builder(String name) {
             this.name = name;
@@ -470,6 +536,14 @@ public record ToolPolicy(
             return this;
         }
 
+        /**
+         * Overrides the session enforcement mode for this tool, or passes {@code null} to inherit the session default.
+         */
+        public Builder enforcementMode(EnforcementMode enforcementMode) {
+            this.enforcementMode = enforcementMode;
+            return this;
+        }
+
         public ToolPolicy build() {
             boolean effectiveRequireIdempotency = requireIdempotencyKey != null
                 ? requireIdempotencyKey
@@ -487,7 +561,8 @@ public record ToolPolicy(
                 approvalPredicate,
                 executionTimeout,
                 rateLimit,
-                circuitBreaker
+                circuitBreaker,
+                enforcementMode
             );
         }
     }
