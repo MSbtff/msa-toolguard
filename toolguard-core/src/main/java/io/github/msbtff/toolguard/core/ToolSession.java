@@ -38,6 +38,7 @@ public final class ToolSession {
     private final ApprovalGate approvalGate;
     private final ToolRateLimiter rateLimiter;
     private final ToolCircuitBreaker circuitBreaker;
+    private final ToolResultSanitizer resultSanitizer;
     private final Clock clock;
     private final Instant sessionDeadline;
     private final EvidenceLedger evidenceLedger;
@@ -57,6 +58,7 @@ public final class ToolSession {
         this.approvalGate = builder.approvalGate;
         this.rateLimiter = builder.rateLimiter != null ? builder.rateLimiter : new InMemoryToolRateLimiter(builder.clock);
         this.circuitBreaker = builder.circuitBreaker != null ? builder.circuitBreaker : new InMemoryToolCircuitBreaker(builder.clock);
+        this.resultSanitizer = builder.resultSanitizer;
         this.clock = builder.clock;
         this.sessionDeadline = builder.sessionTimeout == null ? null : builder.clock.instant().plus(builder.sessionTimeout);
         this.evidenceLedger = new EvidenceLedger(builder.clock);
@@ -84,6 +86,10 @@ public final class ToolSession {
 
     public EnforcementMode enforcementMode() {
         return enforcementMode;
+    }
+
+    public ToolResultSanitizer resultSanitizer() {
+        return resultSanitizer;
     }
 
     /**
@@ -402,15 +408,16 @@ public final class ToolSession {
         String requestId,
         ToolExecutionOutcome outcome
     ) {
+        ToolExecutionOutcome sanitized = resultSanitizer.sanitize(outcome);
         EvidenceRecord synced = evidenceLedger.recordReplayed(
-            outcome.evidenceId(),
+            sanitized.evidenceId(),
             policy.evidencePrefix(),
             policy.name(),
-            outcome.status(),
+            sanitized.status(),
             requestId,
-            outcome.facts()
+            sanitized.facts()
         );
-        return outcome.withEvidence(synced.evidenceId(), requestId);
+        return sanitized.withEvidence(synced.evidenceId(), requestId);
     }
 
     private ToolExecutionOutcome invokeAndRecord(
@@ -424,24 +431,27 @@ public final class ToolSession {
                 invokeWithTimeout(policy, handler, resolvedArgs),
                 "tool handler returned null"
             );
+            ToolExecutionOutcome sanitized = resultSanitizer.sanitize(raw);
             EvidenceRecord record = evidenceLedger.record(
                 policy.evidencePrefix(),
                 policy.name(),
-                raw.status(),
+                sanitized.status(),
                 requestId,
-                raw.facts()
+                sanitized.facts()
             );
-            return raw.withEvidence(record.evidenceId(), requestId);
+            return sanitized.withEvidence(record.evidenceId(), requestId);
         } catch (UncertainExecutionException uncertain) {
             String message = uncertain.getMessage() == null ? "uncertain_execution" : uncertain.getMessage();
+            ToolExecutionOutcome pending = resultSanitizer.sanitize(ToolExecutionOutcome.pending(requestId, message));
+            String safeReason = pending.message() == null ? "uncertain_execution" : pending.message();
             EvidenceRecord record = evidenceLedger.record(
                 policy.evidencePrefix(),
                 policy.name(),
                 ToolExecutionStatus.PENDING,
                 requestId,
-                Map.of("reason", message)
+                Map.of("reason", safeReason)
             );
-            return ToolExecutionOutcome.pending(requestId, message).withEvidence(record.evidenceId(), requestId);
+            return pending.withEvidence(record.evidenceId(), requestId);
         }
     }
 
@@ -643,6 +653,7 @@ public final class ToolSession {
         private ApprovalGate approvalGate = ApprovalGate.DENY_ALL;
         private ToolRateLimiter rateLimiter;
         private ToolCircuitBreaker circuitBreaker;
+        private ToolResultSanitizer resultSanitizer = ToolResultSanitizer.NOOP;
         private Duration sessionTimeout;
         private Clock clock = Clock.systemUTC();
 
@@ -725,6 +736,11 @@ public final class ToolSession {
 
         public Builder circuitBreaker(ToolCircuitBreaker circuitBreaker) {
             this.circuitBreaker = Objects.requireNonNull(circuitBreaker, "circuitBreaker");
+            return this;
+        }
+
+        public Builder resultSanitizer(ToolResultSanitizer resultSanitizer) {
+            this.resultSanitizer = Objects.requireNonNull(resultSanitizer, "resultSanitizer");
             return this;
         }
 

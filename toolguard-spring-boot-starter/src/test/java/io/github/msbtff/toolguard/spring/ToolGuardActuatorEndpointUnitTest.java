@@ -114,6 +114,8 @@ class ToolGuardActuatorEndpointUnitTest {
         Map<String, Object> bundleSummary = (Map<String, Object>) summary.get("policyBundle");
         assertEquals("ops-bundle", bundleSummary.get("name"));
         assertEquals(bundle.toCanonicalDigest(), bundleSummary.get("canonicalDigest"));
+        Map<String, Object> sanitizerSummary = (Map<String, Object>) summary.get("resultSanitizer");
+        assertEquals(false, sanitizerSummary.get("active"));
 
         Map<String, Object> approvalsSection = endpoint.section("approvals");
         assertEquals(true, approvalsSection.get("manageable"));

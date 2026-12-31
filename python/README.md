@@ -25,6 +25,8 @@ Java `toolguard-core` 및 `contracts/*.schema.json` · `contracts/canonical-dige
 - **Execution & Session Timeouts**:
   - `ToolPolicy(execution_timeout_ms=...)`: 시간 초과 시 자동으로 `UncertainExecutionError` → `PENDING` 전환
   - `ToolSession(session_timeout_seconds=...)`: 세션 데드라인 초과 시 `ViolationCode.SESSION_TIMEOUT` 차단
+- **Post-Execution Tool Result Sanitizer (`ToolResultSanitizer`)**:
+  - `ToolSession(result_sanitizer=ToolResultSanitizer.defaults(max_string_length=..., max_collection_items=...))`으로 도구 반환 `facts`·`message`·`PENDING` 사유·리플레이 결과의 민감 키, Bearer 토큰, API 키, 멀티라인 PEM 개인키 전체 블록, 커스텀 패턴을 `EvidenceLedger` 기록 및 LLM 컨텍스트 전달 전에 멱등하게 `[REDACTED]` 마스킹·트런케이션
 - **Evidence Ledger, Output Secret Leak Guard & Auto-Repair (`EvidenceLedger`, `OutputVerifier`, `VerifiedAgentRunner`)**:
   - `contracts/evidence-record-v1.schema.json` 호환 불변 근거 발급 및 결정론적 자가수정 피드백 루프
   - `forbid_default_secrets=True`, `forbid_output_keys`, `forbid_output_patterns`으로 최종 출력의 값뿐 아니라 Dict 키의 시크릿·PII 유출까지 값 미노출 상태(`attributes.<key>`)로 차단(`SECRET_LEAK_DETECTED`, `FORBIDDEN_OUTPUT_KEY`, `FORBIDDEN_OUTPUT_PATTERN`)

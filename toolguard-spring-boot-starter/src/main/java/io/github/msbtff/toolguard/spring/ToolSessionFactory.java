@@ -7,6 +7,7 @@ import io.github.msbtff.toolguard.core.ToolCircuitBreaker;
 import io.github.msbtff.toolguard.core.ToolExecutionListener;
 import io.github.msbtff.toolguard.core.ToolExecutionStore;
 import io.github.msbtff.toolguard.core.ToolRateLimiter;
+import io.github.msbtff.toolguard.core.ToolResultSanitizer;
 import io.github.msbtff.toolguard.core.ToolSession;
 import java.util.List;
 import java.util.Objects;
@@ -18,6 +19,7 @@ public final class ToolSessionFactory {
     private final ApprovalGate approvalGate;
     private final ToolRateLimiter rateLimiter;
     private final ToolCircuitBreaker circuitBreaker;
+    private final ToolResultSanitizer resultSanitizer;
 
     public ToolSessionFactory(
         ToolGuardProperties properties,
@@ -58,12 +60,33 @@ public final class ToolSessionFactory {
         ToolRateLimiter rateLimiter,
         ToolCircuitBreaker circuitBreaker
     ) {
+        this(
+            properties,
+            executionStore,
+            listeners,
+            approvalGate,
+            rateLimiter,
+            circuitBreaker,
+            ToolResultSanitizer.NOOP
+        );
+    }
+
+    public ToolSessionFactory(
+        ToolGuardProperties properties,
+        ToolExecutionStore executionStore,
+        List<ToolExecutionListener> listeners,
+        ApprovalGate approvalGate,
+        ToolRateLimiter rateLimiter,
+        ToolCircuitBreaker circuitBreaker,
+        ToolResultSanitizer resultSanitizer
+    ) {
         this.properties = Objects.requireNonNull(properties, "properties");
         this.executionStore = Objects.requireNonNull(executionStore, "executionStore");
         this.listeners = List.copyOf(Objects.requireNonNull(listeners, "listeners"));
         this.approvalGate = Objects.requireNonNull(approvalGate, "approvalGate");
         this.rateLimiter = Objects.requireNonNull(rateLimiter, "rateLimiter");
         this.circuitBreaker = Objects.requireNonNull(circuitBreaker, "circuitBreaker");
+        this.resultSanitizer = Objects.requireNonNull(resultSanitizer, "resultSanitizer");
     }
 
     public ToolSession.Builder newSession(String scopeKey) {
@@ -81,6 +104,7 @@ public final class ToolSessionFactory {
             .approvalGate(approvalGate)
             .rateLimiter(rateLimiter)
             .circuitBreaker(circuitBreaker)
+            .resultSanitizer(resultSanitizer)
             .listener(composite);
         if (properties.getDefaultSessionTimeout() != null) {
             builder.sessionTimeout(properties.getDefaultSessionTimeout());

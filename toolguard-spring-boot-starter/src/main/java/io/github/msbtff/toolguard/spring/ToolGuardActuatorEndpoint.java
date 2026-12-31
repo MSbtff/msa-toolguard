@@ -7,6 +7,7 @@ import io.github.msbtff.toolguard.core.ToolCircuitBreaker;
 import io.github.msbtff.toolguard.core.ToolExecutionStore;
 import io.github.msbtff.toolguard.core.ToolPolicyBundle;
 import io.github.msbtff.toolguard.core.ToolRateLimiter;
+import io.github.msbtff.toolguard.core.ToolResultSanitizer;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -36,6 +37,7 @@ public class ToolGuardActuatorEndpoint {
     private final ToolCircuitBreaker circuitBreaker;
     private final ToolGuardRetentionCleaner retentionCleaner;
     private final @Nullable ToolPolicyBundle policyBundle;
+    private final ToolResultSanitizer resultSanitizer;
 
     public ToolGuardActuatorEndpoint(
         ToolGuardProperties properties,
@@ -46,6 +48,28 @@ public class ToolGuardActuatorEndpoint {
         ToolGuardRetentionCleaner retentionCleaner,
         @Nullable ToolPolicyBundle policyBundle
     ) {
+        this(
+            properties,
+            executionStore,
+            approvalGate,
+            rateLimiter,
+            circuitBreaker,
+            retentionCleaner,
+            policyBundle,
+            ToolResultSanitizer.NOOP
+        );
+    }
+
+    public ToolGuardActuatorEndpoint(
+        ToolGuardProperties properties,
+        ToolExecutionStore executionStore,
+        ApprovalGate approvalGate,
+        ToolRateLimiter rateLimiter,
+        ToolCircuitBreaker circuitBreaker,
+        ToolGuardRetentionCleaner retentionCleaner,
+        @Nullable ToolPolicyBundle policyBundle,
+        ToolResultSanitizer resultSanitizer
+    ) {
         this.properties = Objects.requireNonNull(properties, "properties");
         this.executionStore = Objects.requireNonNull(executionStore, "executionStore");
         this.approvalGate = Objects.requireNonNull(approvalGate, "approvalGate");
@@ -53,6 +77,7 @@ public class ToolGuardActuatorEndpoint {
         this.circuitBreaker = Objects.requireNonNull(circuitBreaker, "circuitBreaker");
         this.retentionCleaner = Objects.requireNonNull(retentionCleaner, "retentionCleaner");
         this.policyBundle = policyBundle;
+        this.resultSanitizer = Objects.requireNonNull(resultSanitizer, "resultSanitizer");
     }
 
     @ReadOperation
@@ -87,6 +112,12 @@ public class ToolGuardActuatorEndpoint {
         retention.put("enabled", properties.getRetention().isEnabled());
         retention.put("running", retentionCleaner.isRunning());
         root.put("retention", Collections.unmodifiableMap(retention));
+
+        Map<String, Object> sanitizer = new LinkedHashMap<>();
+        sanitizer.put("active", !resultSanitizer.isNoop());
+        sanitizer.put("maxStringLength", resultSanitizer.maxStringLength());
+        sanitizer.put("maxCollectionItems", resultSanitizer.maxCollectionItems());
+        root.put("resultSanitizer", Collections.unmodifiableMap(sanitizer));
 
         if (policyBundle != null) {
             Map<String, Object> bundle = new LinkedHashMap<>();

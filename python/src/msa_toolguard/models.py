@@ -127,6 +127,17 @@ class ToolExecutionOutcome:
             facts=dict(self.facts),
         )
 
+    def with_sanitized_content(self, message: str | None, facts: dict[str, Any]) -> "ToolExecutionOutcome":
+        return ToolExecutionOutcome(
+            status=self.status,
+            evidence_id=self.evidence_id,
+            request_id=self.request_id,
+            rejection_code=self.rejection_code,
+            message=message,
+            replayed=self.replayed,
+            facts=dict(facts),
+        )
+
 
 @dataclass(frozen=True)
 class ToolExecutionEvent:

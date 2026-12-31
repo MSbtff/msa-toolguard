@@ -91,6 +91,11 @@ from .resilience import (
     ToolCircuitBreaker,
     ToolRateLimiter,
 )
+from .sanitizer import (
+    DEFAULT_SANITIZER_SECRET_PATTERNS,
+    NOOP_RESULT_SANITIZER,
+    ToolResultSanitizer,
+)
 from .schema import (
     ToolMetadata,
     build_input_schema,
@@ -123,8 +128,10 @@ __all__ = [
     "CASSETTE_VERSION",
     "DEFAULT_MCP_TOKEN_ENV",
     "DEFAULT_REDACTED_KEYS",
+    "DEFAULT_SANITIZER_SECRET_PATTERNS",
     "DEFAULT_SECRET_PATTERNS",
     "MCP_PROTOCOL_VERSION",
+    "NOOP_RESULT_SANITIZER",
     "POLICY_BUNDLE_VERSION",
     "UUID_RE",
     "A2AError",
@@ -185,6 +192,7 @@ __all__ = [
     "ToolPolicy",
     "ToolPolicyBundle",
     "ToolRateLimiter",
+    "ToolResultSanitizer",
     "ToolSession",
     "ToolTranscriptRecorder",
     "TranscriptEntry",
