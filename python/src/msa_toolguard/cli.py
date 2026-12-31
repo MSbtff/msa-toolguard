@@ -12,6 +12,7 @@ from typing import Any, Sequence, TextIO
 from .approval import ApprovalTicket
 from .audit_analysis import summarize_audit_jsonl, verify_audit_jsonl
 from .policy import ToolPolicyBundle
+from .policy_diff import diff_policy_bundles
 from .schema import export_tools_json, to_anthropic_tools, to_mcp_tools, to_openai_tools
 from .sqlite_approval import DEFAULT_APPROVAL_TABLE_NAME, SQLiteApprovalGate
 
@@ -50,6 +51,29 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_digest = sub.add_parser("digest", help="Print the canonical SHA-256 digest of a ToolPolicyBundle.")
     p_digest.add_argument("bundle", help="Path to the policy bundle JSON file.")
+
+    p_diff = sub.add_parser(
+        "diff",
+        help="Compare two ToolPolicyBundle files and classify security relaxations and tightenings.",
+    )
+    p_diff.add_argument("base", help="Path to the baseline policy bundle JSON file.")
+    p_diff.add_argument("target", help="Path to the candidate target policy bundle JSON file.")
+    p_diff.add_argument(
+        "--format",
+        choices=("text", "json", "markdown"),
+        default="text",
+        help="Output format (default: text).",
+    )
+    p_diff.add_argument(
+        "--fail-on-relaxation",
+        action="store_true",
+        help="Exit with code 1 if any security relaxation is detected.",
+    )
+    p_diff.add_argument(
+        "--fail-on-change",
+        action="store_true",
+        help="Exit with code 1 if any policy change is detected.",
+    )
 
     p_export = sub.add_parser("export-schema", help="Export MCP, OpenAI, or Anthropic tool JSON Schema.")
     p_export.add_argument("bundle", help="Path to the policy bundle JSON file.")
@@ -193,6 +217,23 @@ def _handle_digest(args: argparse.Namespace, out: TextIO) -> int:
     return 0
 
 
+def _handle_diff(args: argparse.Namespace, out: TextIO) -> int:
+    base_bundle = ToolPolicyBundle.load(args.base)
+    target_bundle = ToolPolicyBundle.load(args.target)
+    report = diff_policy_bundles(base_bundle, target_bundle)
+    if args.format == "json":
+        _write_json(out, report.to_dict())
+    elif args.format == "markdown":
+        out.write(report.to_markdown())
+    else:
+        out.write(report.to_text())
+    if args.fail_on_relaxation and report.has_relaxations:
+        return 1
+    if args.fail_on_change and report.has_changes:
+        return 1
+    return 0
+
+
 def _handle_export_schema(args: argparse.Namespace, out: TextIO) -> int:
     bundle = ToolPolicyBundle.load(args.bundle)
     if args.format == "mcp":
@@ -314,6 +355,8 @@ def main(
             return _handle_validate(parsed, out)
         if parsed.command == "digest":
             return _handle_digest(parsed, out)
+        if parsed.command == "diff":
+            return _handle_diff(parsed, out)
         if parsed.command == "export-schema":
             return _handle_export_schema(parsed, out)
         if parsed.command == "approvals":

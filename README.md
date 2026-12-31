@@ -47,9 +47,10 @@ LLM은 확률적 추론에 기반하므로 시스템 프롬프트만으로는 �
 - **선언적 인자 규칙 (`DeclarativeDenyRule`, `DenyRules`)**:
   - 대소문자 무시 재귀 금지 키(`FORBID_KEYS`), 허용 키 화이트리스트(`ALLOWED_KEYS`), 정수 범위(`INTEGER_RANGE`), 값 정규식 패턴 차단(`FORBID_VALUE_PATTERN`) (`POLICY_DENIED`)
   - 4종 규칙 모두 `contracts/tool-policy-v1.schema.json`과 양방향 직렬화되며, 비선언적 커스텀 람다나 비호환 외부 정규식 플래그는 직렬화 시 fail-closed 차단
-- **공통 정책 번들 (`ToolPolicyBundle`, `contracts/tool-policy-bundle-v1.schema.json`)**:
+- **공통 정책 번들 (`ToolPolicyBundle`, `PolicyBundleDiff`, `contracts/tool-policy-bundle-v1.schema.json`)**:
   - 복수 도구 정책과 세션 기본값(`maxAccessLevel`, `maxTotalCalls`, `sessionTimeoutMs`, `enforcementMode`)을 단일 JSON 파일로 외부화하여 Java와 Python이 바이트 단위로 동일한 정규화 SHA-256 다이제스트(`toCanonicalDigest()` / `canonical_digest()`)로 공유
   - 로드 시점에 중복 도구명·미존재 `requires` 대상·DAG 순환 의존성(3-color DFS)·미정의 오타 필드를 즉시 검증하고, Spring Boot에서는 `toolguard.policy-bundle-location`으로 기동 시 자동 로딩
+  - `PolicyBundleDiff.compare(base, target)` / `bundle.diff(target)`: 두 정책 번들을 비교해 권한 승격·승인/멱등성 해제·스코프/선행조건/거부 규칙 축소·예산/복원력 완화·`ENFORCE -> SHADOW` 전환 등 모든 변경을 `RELAXATION` / `TIGHTENING` / `INFO`로 자동 분류하고 텍스트·JSON·PR 리뷰용 Markdown으로 출력
 - **Shadow / Dry-Run 점진 적용 감사 모드 (`EnforcementMode`: `ENFORCE` | `SHADOW`)**:
   - 신규 정책을 프로덕션에 단계적으로 도입할 때 세션 기본값(`EnforcementMode.SHADOW`)뿐 아니라 개별 `ToolPolicy.enforcementMode` / `@GuardedTool(enforcementMode = ToolEnforcementMode.SHADOW | ENFORCE)`로 **도구별 오버라이드**를 지정할 수 있습니다. 기존 도구는 `ENFORCE`로 유지하면서 신규 도구만 `SHADOW` 카나리 배포하거나, 반대로 `SHADOW` 세션에서 고위험 `MUTATING` 도구만 `ENFORCE`로 고정할 수 있습니다(`null`/`INHERIT` 시 세션 기본값 상속, JSON 계약 생략으로 기존 번들 SHA-256 호환 유지).
   - 정책·운영 위반 7종(`PREREQUISITE_NOT_MET`, `POLICY_DENIED`, `MISSING_IDEMPOTENCY_KEY`, `CALL_BUDGET_EXCEEDED`, `CIRCUIT_OPEN`, `RATE_LIMITED`, `APPROVAL_REQUIRED`)은 실행 차단 대신 `shadowed=true` 감사 이벤트·`toolguard.tool.shadow_violations` 전용 메트릭·`toolguard.shadow.*` OTel 스팬으로 기록하고 실행을 진행합니다(리스너 오류가 실트래픽을 깨뜨리지 않도록 격리).
@@ -323,11 +324,12 @@ Java `ToolTranscriptRecorder`와 Python `msa_toolguard.ToolTranscriptRecorder` �
 
 ### 7. 운영 CLI (`python -m msa_toolguard`) & Spring Boot Actuator (`/actuator/toolguard`)
 
-- **Python CLI**: CI 정책 검증·다이제스트 산출·도구 스키마 생성·JSONL 감사 로그 검증/섀도 위반 요약·SQLite HITL 승인 티켓 운영을 지원합니다.
+- **Python CLI**: CI 정책 검증·다이제스트 산출·정책 번들 보안 회귀 Diff·도구 스키마 생성·JSONL 감사 로그 검증/섀도 위반 요약·SQLite HITL 승인 티켓 운영을 지원합니다.
 
 ```bash
 PYTHONPATH=python/src python3 -m msa_toolguard validate policies.json --json
 PYTHONPATH=python/src python3 -m msa_toolguard digest policies.json
+PYTHONPATH=python/src python3 -m msa_toolguard diff policies-v1.json policies-v2.json --format markdown --fail-on-relaxation
 PYTHONPATH=python/src python3 -m msa_toolguard export-schema policies.json --format mcp --pretty
 PYTHONPATH=python/src python3 -m msa_toolguard audit verify logs/toolguard-audit.jsonl --check-secrets
 PYTHONPATH=python/src python3 -m msa_toolguard audit summary logs/toolguard-audit.jsonl --format markdown --fail-on-shadow
@@ -343,7 +345,7 @@ PYTHONPATH=python/src python3 -m msa_toolguard approvals approve <approval-id> -
 
 | 모듈 | 역할 | 의존성 |
 |---|---|---|
-| `toolguard-core` | 정책·선언적 `DenyRules`·`ToolPolicyBundle`·`EnforcementMode`(ENFORCE/SHADOW)·`ToolSchemaExporter`·예산·스코프·HITL `ApprovalGate`·`ToolRateLimiter`·`ToolCircuitBreaker`·가상 스레드 타임아웃·근거 원장·시크릿 유출 차단 `OutputVerifier`·`VerifiedAgentRunner`·`AuditLogFormatter`·`JsonlFileAuditSink`·멱등 실행 코어 | 순수 Java 21 (외부 런타임 의존성 없음) |
+| `toolguard-core` | 정책·선언적 `DenyRules`·`ToolPolicyBundle`·`PolicyBundleDiff`·`EnforcementMode`(ENFORCE/SHADOW)·`ToolSchemaExporter`·예산·스코프·HITL `ApprovalGate`·`ToolRateLimiter`·`ToolCircuitBreaker`·가상 스레드 타임아웃·근거 원장·시크릿 유출 차단 `OutputVerifier`·`VerifiedAgentRunner`·`AuditLogFormatter`·`JsonlFileAuditSink`·멱등 실행 코어 | 순수 Java 21 (외부 런타임 의존성 없음) |
 | `toolguard-spring-boot-starter` | Spring Boot 4 AutoConfiguration, `@GuardedTool`, `Jdbc/RedisToolExecutionStore`, `Jdbc/RedisApprovalGate`, `RedisToolRateLimiter`, `RedisToolCircuitBreaker`, `ToolGuardRetentionCleaner`, 선택적 `/actuator/toolguard` 엔드포인트, SLF4J 감사 로그, `JsonlFileAuditSink` 자동 구성, Micrometer 메트릭, 선택적 `OpenTelemetryToolExecutionListener` | Spring Boot 4.1+, JDBC/Redis/Actuator/Micrometer/OpenTelemetry (optional) |
 | `toolguard-test-fixtures` | Record/Replay(VCR) 하네스 및 정책·근거 검증 JUnit 5 단언 유틸 | JUnit 5 |
 | `samples` | 외부 MSA·LLM 없이 단독 실행 가능한 정책 번들·Shadow/Dry-Run·MCP 스키마·시크릿 차단·HITL 티켓·타임아웃·자가수정·JSONL/Markdown 감사로그 데모 | `toolguard-core`, `toolguard-test-fixtures` |

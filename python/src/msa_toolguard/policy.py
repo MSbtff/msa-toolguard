@@ -596,6 +596,11 @@ class ToolPolicyBundle:
     def canonical_digest(self) -> str:
         return canonical_sha256(self.to_contract_dict())
 
+    def diff(self, target: "ToolPolicyBundle") -> Any:
+        from .policy_diff import diff_policy_bundles
+
+        return diff_policy_bundles(self, target)
+
     @classmethod
     def from_contract_dict(cls, payload: dict[str, Any]) -> "ToolPolicyBundle":
         if not isinstance(payload, dict):

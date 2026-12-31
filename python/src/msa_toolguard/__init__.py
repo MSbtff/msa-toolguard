@@ -74,6 +74,12 @@ from .policy import (
     forbid_value_pattern_rule,
     integer_range_rule,
 )
+from .policy_diff import (
+    ChangeSeverity,
+    PolicyBundleDiff,
+    PolicyChange,
+    diff_policy_bundles,
+)
 from .resilience import (
     CircuitBreakerDecision,
     CircuitBreakerPolicy,
@@ -139,6 +145,7 @@ __all__ = [
     "AuditSummary",
     "AuditTrailListener",
     "AuditVerificationReport",
+    "ChangeSeverity",
     "CircuitBreakerDecision",
     "CircuitBreakerPolicy",
     "CircuitBreakerState",
@@ -162,6 +169,8 @@ __all__ = [
     "LoopbackMcpServer",
     "OpenCodeRunnerError",
     "OutputVerifier",
+    "PolicyBundleDiff",
+    "PolicyChange",
     "RateLimitDecision",
     "RateLimitPolicy",
     "SQLiteApprovalGate",
@@ -195,6 +204,7 @@ __all__ = [
     "canonical_json",
     "canonical_sha256",
     "declarative_deny_rule_from_dict",
+    "diff_policy_bundles",
     "export_tools_json",
     "forbid_keys_rule",
     "forbid_value_pattern_rule",

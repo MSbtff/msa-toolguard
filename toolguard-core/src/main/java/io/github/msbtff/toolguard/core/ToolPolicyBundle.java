@@ -237,6 +237,13 @@ public final class ToolPolicyBundle {
         return CanonicalDigest.sha256(toContractMap());
     }
 
+    /**
+     * Compares this bundle (as base) against {@code target} and classifies every change by security impact.
+     */
+    public PolicyBundleDiff diff(ToolPolicyBundle target) {
+        return PolicyBundleDiff.compare(this, target);
+    }
+
     public static ToolPolicyBundle fromContractMap(Map<String, Object> payload) {
         Objects.requireNonNull(payload, "payload");
         for (String key : payload.keySet()) {
