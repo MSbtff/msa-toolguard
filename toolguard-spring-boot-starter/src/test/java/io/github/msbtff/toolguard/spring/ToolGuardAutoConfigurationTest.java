@@ -20,6 +20,7 @@ import io.github.msbtff.toolguard.core.ToolExecutionStore;
 import io.github.msbtff.toolguard.core.ToolPolicy;
 import io.github.msbtff.toolguard.core.ToolPolicyBundle;
 import io.github.msbtff.toolguard.core.ToolRateLimiter;
+import io.github.msbtff.toolguard.core.ToolResultSanitizer;
 import io.github.msbtff.toolguard.core.ToolSession;
 import io.github.msbtff.toolguard.core.UncertainExecutionException;
 import io.github.msbtff.toolguard.core.ViolationCode;
@@ -490,5 +491,68 @@ class ToolGuardAutoConfigurationTest {
         } finally {
             tracerProvider.close();
         }
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void autoConfiguresToolResultSanitizerFromPropertiesAndRespectsCustomBean() {
+        new ApplicationContextRunner()
+            .withConfiguration(AutoConfigurations.of(ToolGuardAutoConfiguration.class))
+            .withPropertyValues(
+                "toolguard.result-sanitizer.enabled=true",
+                "toolguard.result-sanitizer.redact-default-secrets=true",
+                "toolguard.result-sanitizer.extra-redact-keys[0]=internal_secret",
+                "toolguard.result-sanitizer.extra-redact-patterns[0]=\\bSSN-\\d{3}-\\d{2}-\\d{4}\\b",
+                "toolguard.result-sanitizer.max-string-length=32",
+                "toolguard.result-sanitizer.max-collection-items=2"
+            )
+            .run(context -> {
+                ToolResultSanitizer sanitizer = context.getBean(ToolResultSanitizer.class);
+                assertNotNull(sanitizer);
+                org.junit.jupiter.api.Assertions.assertFalse(sanitizer.isNoop());
+
+                ToolGuardActuatorEndpoint endpoint = context.getBean(ToolGuardActuatorEndpoint.class);
+                Map<String, Object> sanitizerSummary = (Map<String, Object>) endpoint.summary().get("resultSanitizer");
+                assertEquals(true, sanitizerSummary.get("active"));
+                assertEquals(32, sanitizerSummary.get("maxStringLength"));
+                assertEquals(2, sanitizerSummary.get("maxCollectionItems"));
+
+                ToolSessionFactory factory = context.getBean(ToolSessionFactory.class);
+                ToolSession session = factory.newSession("tenant-san")
+                    .registerTool(
+                        ToolPolicy.builder("read_secret").maxCalls(2).build(),
+                        args -> ToolExecutionOutcome.completed(Map.of(
+                            "internal_secret", "top-secret",
+                            "note", "id SSN-123-45-6789 " + "z".repeat(40),
+                            "list", List.of("a", "b", "c")
+                        ))
+                    )
+                    .build();
+
+                ToolExecutionOutcome out = session.execute("read_secret", Map.of());
+                assertEquals("[REDACTED]", out.facts().get("internal_secret"));
+                String note = (String) out.facts().get("note");
+                org.junit.jupiter.api.Assertions.assertFalse(note.contains("SSN-123-45-6789"));
+                assertEquals(32, note.length());
+                assertEquals(List.of("a", "b"), out.facts().get("list"));
+            });
+
+        ToolResultSanitizer custom = ToolResultSanitizer.builder().redactKey("only_this").build();
+        new ApplicationContextRunner()
+            .withConfiguration(AutoConfigurations.of(ToolGuardAutoConfiguration.class))
+            .withBean(ToolResultSanitizer.class, () -> custom)
+            .run(context -> {
+                assertEquals(custom, context.getBean(ToolResultSanitizer.class));
+                ToolSession session = context.getBean(ToolSessionFactory.class)
+                    .newSession("tenant-custom-san")
+                    .registerTool(
+                        ToolPolicy.builder("read_custom").maxCalls(1).build(),
+                        args -> ToolExecutionOutcome.completed(Map.of("only_this", "val", "ok", "yes"))
+                    )
+                    .build();
+                ToolExecutionOutcome out = session.execute("read_custom", Map.of());
+                assertEquals("[REDACTED]", out.facts().get("only_this"));
+                assertEquals("yes", out.facts().get("ok"));
+            });
     }
 }

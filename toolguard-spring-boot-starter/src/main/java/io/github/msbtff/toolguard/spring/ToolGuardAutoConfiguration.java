@@ -12,6 +12,7 @@ import io.github.msbtff.toolguard.core.ToolExecutionListener;
 import io.github.msbtff.toolguard.core.ToolExecutionStore;
 import io.github.msbtff.toolguard.core.ToolPolicyBundle;
 import io.github.msbtff.toolguard.core.ToolRateLimiter;
+import io.github.msbtff.toolguard.core.ToolResultSanitizer;
 import io.github.msbtff.toolguard.spring.store.JdbcApprovalGate;
 import io.github.msbtff.toolguard.spring.store.JdbcToolExecutionStore;
 import io.github.msbtff.toolguard.spring.store.RedisApprovalGate;
@@ -83,13 +84,40 @@ public class ToolGuardAutoConfiguration {
 
     @Bean
     @ConditionalOnMissingBean
+    @ConditionalOnProperty(prefix = "toolguard.result-sanitizer", name = "enabled", havingValue = "true")
+    public ToolResultSanitizer toolResultSanitizer(ToolGuardProperties properties) {
+        ToolGuardProperties.ResultSanitizerProperties cfg = properties.getResultSanitizer();
+        ToolResultSanitizer.Builder builder = ToolResultSanitizer.builder();
+        if (cfg.isRedactDefaultSecrets()) {
+            builder.redactDefaultSecrets();
+        }
+        if (cfg.getExtraRedactKeys() != null && !cfg.getExtraRedactKeys().isEmpty()) {
+            builder.redactKeys(cfg.getExtraRedactKeys());
+        }
+        if (cfg.getExtraRedactPatterns() != null) {
+            for (String regex : cfg.getExtraRedactPatterns()) {
+                builder.redactPattern(regex);
+            }
+        }
+        if (cfg.getMaxStringLength() != null) {
+            builder.maxStringLength(cfg.getMaxStringLength());
+        }
+        if (cfg.getMaxCollectionItems() != null) {
+            builder.maxCollectionItems(cfg.getMaxCollectionItems());
+        }
+        return builder.build();
+    }
+
+    @Bean
+    @ConditionalOnMissingBean
     public ToolSessionFactory toolSessionFactory(
         ToolGuardProperties properties,
         ToolExecutionStore executionStore,
         ObjectProvider<ToolExecutionListener> listeners,
         ObjectProvider<ApprovalGate> approvalGate,
         ToolRateLimiter rateLimiter,
-        ToolCircuitBreaker circuitBreaker
+        ToolCircuitBreaker circuitBreaker,
+        ObjectProvider<ToolResultSanitizer> resultSanitizer
     ) {
         return new ToolSessionFactory(
             properties,
@@ -97,7 +125,8 @@ public class ToolGuardAutoConfiguration {
             listeners.orderedStream().toList(),
             approvalGate.getIfAvailable(() -> ApprovalGate.DENY_ALL),
             rateLimiter,
-            circuitBreaker
+            circuitBreaker,
+            resultSanitizer.getIfAvailable(() -> ToolResultSanitizer.NOOP)
         );
     }
 
@@ -358,7 +387,8 @@ public class ToolGuardAutoConfiguration {
             ToolRateLimiter rateLimiter,
             ToolCircuitBreaker circuitBreaker,
             ToolGuardRetentionCleaner retentionCleaner,
-            ObjectProvider<ToolPolicyBundle> policyBundle
+            ObjectProvider<ToolPolicyBundle> policyBundle,
+            ObjectProvider<ToolResultSanitizer> resultSanitizer
         ) {
             return new ToolGuardActuatorEndpoint(
                 properties,
@@ -367,7 +397,8 @@ public class ToolGuardAutoConfiguration {
                 rateLimiter,
                 circuitBreaker,
                 retentionCleaner,
-                policyBundle.getIfAvailable()
+                policyBundle.getIfAvailable(),
+                resultSanitizer.getIfAvailable(() -> ToolResultSanitizer.NOOP)
             );
         }
     }

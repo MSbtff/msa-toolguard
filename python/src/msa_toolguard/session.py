@@ -29,6 +29,7 @@ from .resilience import (
     ToolCircuitBreaker,
     ToolRateLimiter,
 )
+from .sanitizer import NOOP_RESULT_SANITIZER, ToolResultSanitizer
 from .store import InMemoryToolExecutionStore, ToolExecutionStore
 
 ToolHandler = Callable[[dict[str, Any]], ToolExecutionOutcome]
@@ -50,6 +51,7 @@ class ToolSession:
         approval_gate: ApprovalGate | None = None,
         rate_limiter: ToolRateLimiter | None = None,
         circuit_breaker: ToolCircuitBreaker | None = None,
+        result_sanitizer: ToolResultSanitizer | None = None,
         session_timeout_seconds: float | None = None,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
@@ -59,6 +61,8 @@ class ToolSession:
             raise ValueError("session_timeout_seconds must be positive")
         if not isinstance(enforcement_mode, EnforcementMode):
             raise ValueError("enforcement_mode must be an EnforcementMode")
+        if result_sanitizer is not None and not isinstance(result_sanitizer, ToolResultSanitizer):
+            raise ValueError("result_sanitizer must be a ToolResultSanitizer")
         self.session_id = session_id or str(uuid4())
         self.scope_key = scope_key
         self.max_access_level = max_access_level
@@ -71,6 +75,9 @@ class ToolSession:
         self._clock: Callable[[], datetime] = clock or (lambda: datetime.now(timezone.utc))
         self._rate_limiter: ToolRateLimiter = rate_limiter or InMemoryToolRateLimiter(clock=self._clock)
         self._circuit_breaker: ToolCircuitBreaker = circuit_breaker or InMemoryToolCircuitBreaker(clock=self._clock)
+        self._result_sanitizer: ToolResultSanitizer = (
+            NOOP_RESULT_SANITIZER if result_sanitizer is None else result_sanitizer
+        )
         self._session_deadline: datetime | None = (
             self._clock() + timedelta(seconds=session_timeout_seconds)
             if session_timeout_seconds is not None
@@ -100,6 +107,10 @@ class ToolSession:
     def total_call_count(self) -> int:
         with self._budget_lock:
             return self._total_calls
+
+    @property
+    def result_sanitizer(self) -> ToolResultSanitizer:
+        return self._result_sanitizer
 
     @property
     def registered_policies(self) -> tuple[ToolPolicy, ...]:
@@ -367,15 +378,16 @@ class ToolSession:
         request_id: str,
         outcome: ToolExecutionOutcome,
     ) -> ToolExecutionOutcome:
+        sanitized = self._result_sanitizer.sanitize(outcome)
         synced = self.evidence_ledger.record_replayed(
-            outcome.evidence_id,
+            sanitized.evidence_id,
             policy.evidence_prefix,
             policy.name,
-            outcome.status,
+            sanitized.status,
             request_id,
-            outcome.facts,
+            sanitized.facts,
         )
-        return outcome.with_evidence(synced.evidence_id, request_id)
+        return sanitized.with_evidence(synced.evidence_id, request_id)
 
     def _invoke_and_record(
         self,
@@ -388,24 +400,27 @@ class ToolSession:
             raw = self._invoke_with_timeout(policy, handler, resolved_args)
             if raw is None:
                 raise ValueError("tool handler returned None")
+            sanitized = self._result_sanitizer.sanitize(raw)
             record = self.evidence_ledger.record(
                 policy.evidence_prefix,
                 policy.name,
-                raw.status,
+                sanitized.status,
                 request_id,
-                raw.facts,
+                sanitized.facts,
             )
-            return raw.with_evidence(record.evidence_id, request_id)
+            return sanitized.with_evidence(record.evidence_id, request_id)
         except UncertainExecutionError as uncertain:
             message = str(uncertain) or "uncertain_execution"
+            pending = self._result_sanitizer.sanitize(ToolExecutionOutcome.pending(request_id, message))
+            safe_reason = pending.message or "uncertain_execution"
             record = self.evidence_ledger.record(
                 policy.evidence_prefix,
                 policy.name,
                 ToolExecutionStatus.PENDING,
                 request_id,
-                {"reason": message},
+                {"reason": safe_reason},
             )
-            return ToolExecutionOutcome.pending(request_id, message).with_evidence(record.evidence_id, request_id)
+            return pending.with_evidence(record.evidence_id, request_id)
 
     def _invoke_with_timeout(
         self,

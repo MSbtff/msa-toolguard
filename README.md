@@ -23,8 +23,8 @@ LLM은 확률적 추론에 기반하므로 시스템 프롬프트만으로는 �
 │                      CircuitBreaker · RateLimiter · ApprovalGate · Budget│
 │  2. Execution      : Idempotency Key · Distributed Lock / Lua Fencing · │
 │                      Java 21 Virtual-Thread Timeout → PENDING           │
-│  3. Post-Execution : EvidenceLedger(E1..En) · Replay Sync ·             │
-│                      OutputVerifier(Invariants + Secret Leak Guard) ·   │
+│  3. Post-Execution : ToolResultSanitizer · EvidenceLedger(E1..En) ·     │
+│                      Replay Sync · OutputVerifier(Invariants + Secret) ·│
 │                      AuditLogFormatter · JsonlFileAuditSink · OTel      │
 └─────────────────────────────────────────────────────────────────────────┘
        │  Policy-Compliant, Approved, Resilient & Verified Call
@@ -89,6 +89,8 @@ LLM은 확률적 추론에 기반하므로 시스템 프롬프트만으로는 �
 
 도구 실행 결과를 불변 근거로 기록하고, 최종 구조화 출력 검증·관측성(OpenTelemetry/Micrometer/JSONL 파일 싱크)·LLM 도구 스키마 자동 내보내기를 제공합니다.
 
+- **도구 반환값 시크릿 자동 마스킹·위생화 (`ToolResultSanitizer`)**:
+  - 다운스트림 도구가 반환한 `ToolExecutionOutcome.facts`·`message`(및 `UncertainExecutionException` `PENDING` 사유·리플레이 결과)가 `EvidenceLedger`나 LLM 컨텍스트로 전달되기 전에 민감 키·Bearer 토큰·API 키·멀티라인 PEM 개인키 전체 블록·커스텀 정규식을 멱등하게 `[REDACTED]` 마스킹하고, `maxStringLength`·`maxCollectionItems`로 과대 응답을 트런케이션합니다(`toolguard.result-sanitizer.*`로 Spring Boot 자동 구성 지원).
 - **불변 근거 원장 (`EvidenceLedger`)**: 모든 도구 실행 결과를 순번(`E1`, `E2`, ...)과 Canonical SHA-256 다이제스트로 호스트 측 원장에 자동 기록
 - **출력·시크릿 유출 검증 및 자가수정 루프 (`OutputVerifier`, `VerifiedAgentRunner`)**:
   - 필수 도구 실행 여부, 근거 ID 시퀀스 일치, 도메인 불변식(Invariant) 검증
@@ -187,6 +189,11 @@ toolguard:
   tracing:
     enabled: true
     instrumentation-name: io.github.msbtff.toolguard
+  result-sanitizer:
+    enabled: true
+    redact-default-secrets: true
+    max-string-length: 4096
+    max-collection-items: 100
 ```
 
 ### 3. `@GuardedTool` 등록, 복원력·승인·세션 실행
@@ -345,7 +352,7 @@ PYTHONPATH=python/src python3 -m msa_toolguard approvals approve <approval-id> -
 
 | 모듈 | 역할 | 의존성 |
 |---|---|---|
-| `toolguard-core` | 정책·선언적 `DenyRules`·`ToolPolicyBundle`·`PolicyBundleDiff`·`EnforcementMode`(ENFORCE/SHADOW)·`ToolSchemaExporter`·예산·스코프·HITL `ApprovalGate`·`ToolRateLimiter`·`ToolCircuitBreaker`·가상 스레드 타임아웃·근거 원장·시크릿 유출 차단 `OutputVerifier`·`VerifiedAgentRunner`·`AuditLogFormatter`·`JsonlFileAuditSink`·멱등 실행 코어 | 순수 Java 21 (외부 런타임 의존성 없음) |
+| `toolguard-core` | 정책·선언적 `DenyRules`·`ToolPolicyBundle`·`PolicyBundleDiff`·`EnforcementMode`(ENFORCE/SHADOW)·`ToolSchemaExporter`·예산·스코프·HITL `ApprovalGate`·`ToolRateLimiter`·`ToolCircuitBreaker`·가상 스레드 타임아웃·`ToolResultSanitizer`·근거 원장·시크릿 유출 차단 `OutputVerifier`·`VerifiedAgentRunner`·`AuditLogFormatter`·`JsonlFileAuditSink`·멱등 실행 코어 | 순수 Java 21 (외부 런타임 의존성 없음) |
 | `toolguard-spring-boot-starter` | Spring Boot 4 AutoConfiguration, `@GuardedTool`, `Jdbc/RedisToolExecutionStore`, `Jdbc/RedisApprovalGate`, `RedisToolRateLimiter`, `RedisToolCircuitBreaker`, `ToolGuardRetentionCleaner`, 선택적 `/actuator/toolguard` 엔드포인트, SLF4J 감사 로그, `JsonlFileAuditSink` 자동 구성, Micrometer 메트릭, 선택적 `OpenTelemetryToolExecutionListener` | Spring Boot 4.1+, JDBC/Redis/Actuator/Micrometer/OpenTelemetry (optional) |
 | `toolguard-test-fixtures` | Record/Replay(VCR) 하네스 및 정책·근거 검증 JUnit 5 단언 유틸 | JUnit 5 |
 | `samples` | 외부 MSA·LLM 없이 단독 실행 가능한 정책 번들·Shadow/Dry-Run·MCP 스키마·시크릿 차단·HITL 티켓·타임아웃·자가수정·JSONL/Markdown 감사로그 데모 | `toolguard-core`, `toolguard-test-fixtures` |

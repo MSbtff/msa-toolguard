@@ -24,6 +24,7 @@ public class ToolGuardProperties {
     private RetentionProperties retention = new RetentionProperties();
     private AuditProperties audit = new AuditProperties();
     private TracingProperties tracing = new TracingProperties();
+    private ResultSanitizerProperties resultSanitizer = new ResultSanitizerProperties();
 
     public boolean isEnabled() {
         return enabled;
@@ -119,6 +120,14 @@ public class ToolGuardProperties {
 
     public void setTracing(TracingProperties tracing) {
         this.tracing = tracing;
+    }
+
+    public ResultSanitizerProperties getResultSanitizer() {
+        return resultSanitizer;
+    }
+
+    public void setResultSanitizer(ResultSanitizerProperties resultSanitizer) {
+        this.resultSanitizer = resultSanitizer;
     }
 
     public enum StoreType {
@@ -315,6 +324,63 @@ public class ToolGuardProperties {
             this.instrumentationName = (instrumentationName == null || instrumentationName.isBlank())
                 ? "io.github.msbtff.toolguard"
                 : instrumentationName;
+        }
+    }
+
+    public static class ResultSanitizerProperties {
+        private boolean enabled = false;
+        private boolean redactDefaultSecrets = true;
+        private List<String> extraRedactKeys = new ArrayList<>();
+        private List<String> extraRedactPatterns = new ArrayList<>();
+        private Integer maxStringLength;
+        private Integer maxCollectionItems;
+
+        public boolean isEnabled() {
+            return enabled;
+        }
+
+        public void setEnabled(boolean enabled) {
+            this.enabled = enabled;
+        }
+
+        public boolean isRedactDefaultSecrets() {
+            return redactDefaultSecrets;
+        }
+
+        public void setRedactDefaultSecrets(boolean redactDefaultSecrets) {
+            this.redactDefaultSecrets = redactDefaultSecrets;
+        }
+
+        public List<String> getExtraRedactKeys() {
+            return extraRedactKeys;
+        }
+
+        public void setExtraRedactKeys(List<String> extraRedactKeys) {
+            this.extraRedactKeys = extraRedactKeys;
+        }
+
+        public List<String> getExtraRedactPatterns() {
+            return extraRedactPatterns;
+        }
+
+        public void setExtraRedactPatterns(List<String> extraRedactPatterns) {
+            this.extraRedactPatterns = extraRedactPatterns;
+        }
+
+        public Integer getMaxStringLength() {
+            return maxStringLength;
+        }
+
+        public void setMaxStringLength(Integer maxStringLength) {
+            this.maxStringLength = maxStringLength;
+        }
+
+        public Integer getMaxCollectionItems() {
+            return maxCollectionItems;
+        }
+
+        public void setMaxCollectionItems(Integer maxCollectionItems) {
+            this.maxCollectionItems = maxCollectionItems;
         }
     }
 

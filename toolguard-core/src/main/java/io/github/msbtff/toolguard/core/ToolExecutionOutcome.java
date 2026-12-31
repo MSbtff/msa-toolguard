@@ -39,4 +39,8 @@ public record ToolExecutionOutcome(
     public ToolExecutionOutcome asReplayed() {
         return new ToolExecutionOutcome(status, evidenceId, requestId, rejectionCode, message, true, facts);
     }
+
+    public ToolExecutionOutcome withSanitizedContent(String newMessage, Map<String, Object> newFacts) {
+        return new ToolExecutionOutcome(status, evidenceId, requestId, rejectionCode, newMessage, replayed, newFacts);
+    }
 }
